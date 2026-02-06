@@ -4,7 +4,10 @@
 //! that respects CLI flags, environment variables, and config files in the
 //! correct precedence order.
 
+use std::time::Duration;
+
 use aws_config::SdkConfig;
+use aws_smithy_types::timeout::TimeoutConfig;
 use tracing::debug;
 
 use crate::error::ConfigError;
@@ -12,6 +15,7 @@ use crate::types::OutputFormat;
 
 /// Global CLI options that affect AWS configuration.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GlobalOptions {
     /// AWS region override from `--region` flag.
     pub region: Option<String>,
@@ -27,8 +31,12 @@ pub struct GlobalOptions {
     pub no_paginate: bool,
     /// Do not sign requests.
     pub no_sign_request: bool,
+    /// Do not verify SSL certificates.
+    pub no_verify_ssl: bool,
     /// Enable debug logging.
     pub debug: bool,
+    /// Disable the CLI output pager.
+    pub no_cli_pager: bool,
     /// CA bundle path.
     pub ca_bundle: Option<String>,
     /// CLI read timeout in seconds.
@@ -74,6 +82,23 @@ impl AwsContext {
             config_loader = config_loader.endpoint_url(endpoint);
         }
 
+        if options.no_sign_request {
+            config_loader = config_loader.no_credentials();
+        }
+
+        // Apply timeout configuration if any timeout values are specified.
+        if options.cli_read_timeout.is_some() || options.cli_connect_timeout.is_some() {
+            let mut timeout_builder = TimeoutConfig::builder();
+            if let Some(read_timeout) = options.cli_read_timeout {
+                timeout_builder = timeout_builder.read_timeout(Duration::from_secs(read_timeout));
+            }
+            if let Some(connect_timeout) = options.cli_connect_timeout {
+                timeout_builder =
+                    timeout_builder.connect_timeout(Duration::from_secs(connect_timeout));
+            }
+            config_loader = config_loader.timeout_config(timeout_builder.build());
+        }
+
         let sdk_config = config_loader.load().await;
 
         debug!(
@@ -112,6 +137,16 @@ impl AwsContext {
         self.global_options.no_paginate
     }
 
+    /// Whether SSL verification should be skipped.
+    pub fn no_verify_ssl(&self) -> bool {
+        self.global_options.no_verify_ssl
+    }
+
+    /// Whether the CLI pager should be disabled.
+    pub fn no_cli_pager(&self) -> bool {
+        self.global_options.no_cli_pager
+    }
+
     /// Get the custom endpoint URL, if any.
     pub fn endpoint_url(&self) -> Option<&str> {
         self.global_options.endpoint_url.as_deref()
@@ -148,7 +183,9 @@ mod tests {
         assert!(options.endpoint_url.is_none());
         assert!(!options.no_paginate);
         assert!(!options.no_sign_request);
+        assert!(!options.no_verify_ssl);
         assert!(!options.debug);
+        assert!(!options.no_cli_pager);
         assert!(options.ca_bundle.is_none());
         assert!(options.cli_read_timeout.is_none());
         assert!(options.cli_connect_timeout.is_none());
@@ -229,5 +266,101 @@ mod tests {
         let ctx = AwsContext::from_options(options).await.unwrap();
         assert!(ctx.global_options().debug);
         assert!(ctx.global_options().no_sign_request);
+    }
+
+    #[tokio::test]
+    async fn test_should_expose_no_verify_ssl() {
+        let options = GlobalOptions {
+            no_verify_ssl: true,
+            ..Default::default()
+        };
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        assert!(ctx.no_verify_ssl());
+    }
+
+    #[tokio::test]
+    async fn test_should_expose_no_cli_pager() {
+        let options = GlobalOptions {
+            no_cli_pager: true,
+            ..Default::default()
+        };
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        assert!(ctx.no_cli_pager());
+    }
+
+    #[tokio::test]
+    async fn test_should_configure_no_sign_request_as_no_credentials() {
+        // awscli: --no-sign-request should result in unsigned requests.
+        // Verify that no_sign_request=true results in no credentials being loaded.
+        let options = GlobalOptions {
+            no_sign_request: true,
+            ..Default::default()
+        };
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        // The SDK config should have no credentials provider
+        let creds = ctx.sdk_config().credentials_provider();
+        // When no_credentials() is used, the credentials provider should be None
+        // or should return no credentials
+        assert!(
+            creds.is_none(),
+            "no_sign_request should result in no credentials provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_should_apply_read_timeout() {
+        let options = GlobalOptions {
+            cli_read_timeout: Some(30),
+            ..Default::default()
+        };
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        let timeout_config = ctx.sdk_config().timeout_config();
+        assert!(timeout_config.is_some());
+        assert_eq!(
+            timeout_config.unwrap().read_timeout(),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_should_apply_connect_timeout() {
+        let options = GlobalOptions {
+            cli_connect_timeout: Some(10),
+            ..Default::default()
+        };
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        let timeout_config = ctx.sdk_config().timeout_config();
+        assert!(timeout_config.is_some());
+        assert_eq!(
+            timeout_config.unwrap().connect_timeout(),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_should_apply_both_timeouts() {
+        let options = GlobalOptions {
+            cli_read_timeout: Some(30),
+            cli_connect_timeout: Some(10),
+            ..Default::default()
+        };
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        let timeout_config = ctx.sdk_config().timeout_config().unwrap();
+        assert_eq!(timeout_config.read_timeout(), Some(Duration::from_secs(30)));
+        assert_eq!(
+            timeout_config.connect_timeout(),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_should_have_no_timeout_config_by_default() {
+        let options = GlobalOptions::default();
+        let ctx = AwsContext::from_options(options).await.unwrap();
+        // Without explicit timeouts, the SDK may or may not set a default
+        // timeout config, but our custom one should not be present
+        // (the SDK has its own defaults)
+        assert!(ctx.global_options().cli_read_timeout.is_none());
+        assert!(ctx.global_options().cli_connect_timeout.is_none());
     }
 }

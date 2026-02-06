@@ -112,93 +112,110 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn format_text(value: &Value) -> String {
+        let mut output = Vec::new();
+        TextFormatter.format(value, &mut output).unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    // ========================================================================
+    // awscli parity: scalar values
+    // ========================================================================
+
     #[test]
     fn test_should_format_simple_string() {
-        let value = json!("hello");
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "hello\n");
+        assert_eq!(format_text(&json!("hello")), "hello\n");
     }
 
     #[test]
     fn test_should_format_null_as_none() {
-        let value = Value::Null;
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "None\n");
+        // awscli text format: None for nulls (matching Python's str(None))
+        assert_eq!(format_text(&Value::Null), "None\n");
     }
 
     #[test]
-    fn test_should_format_boolean_as_python_style() {
-        let value = json!(true);
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "True\n");
-    }
-
-    #[test]
-    fn test_should_format_object_with_single_list_key() {
-        let value = json!({"Buckets": [{"Name": "my-bucket", "CreationDate": "2024-01-01"}]});
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        assert!(result.contains("BUCKETS"));
-        assert!(result.contains("my-bucket"));
-    }
-
-    #[test]
-    fn test_should_format_flat_object_as_tab_separated() {
-        let value = json!({"Account": "123456789", "Arn": "arn:aws:iam::123456789:root", "UserId": "AIDA123"});
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        assert!(result.contains('\t'));
+    fn test_should_format_true_as_python_style() {
+        // awscli text format: True/False (matching Python's str(True))
+        assert_eq!(format_text(&json!(true)), "True\n");
     }
 
     #[test]
     fn test_should_format_false_as_python_style() {
-        let value = json!(false);
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "False\n");
+        assert_eq!(format_text(&json!(false)), "False\n");
     }
 
     #[test]
-    fn test_should_format_number() {
-        let value = json!(42);
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "42\n");
+    fn test_should_format_integer() {
+        assert_eq!(format_text(&json!(42)), "42\n");
     }
 
     #[test]
-    fn test_should_format_float_number() {
-        let value = json!(3.14);
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "3.14\n");
+    fn test_should_format_float() {
+        assert_eq!(format_text(&json!(3.14)), "3.14\n");
     }
 
-    #[test]
-    fn test_should_format_array_items_on_separate_lines() {
-        let value = json!(["a", "b", "c"]);
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        assert_eq!(result, "a\nb\nc\n");
-    }
+    // ========================================================================
+    // awscli parity: list users text format (test_text_output.py)
+    // ========================================================================
 
     #[test]
-    fn test_should_format_multiple_buckets_with_label() {
+    fn test_should_format_iam_list_users_text() {
+        // Ported from awscli TestListUsers.test_text_response
+        let value = json!({
+            "Users": [
+                {
+                    "UserName": "testuser-50",
+                    "Path": "/",
+                    "CreateDate": "2013-02-12T19:08:52Z",
+                    "UserId": "EXAMPLEUSERID",
+                    "Arn": "arn:aws:iam::12345:user/testuser1"
+                }
+            ]
+        });
+        let result = format_text(&value);
+        // Single-key object with list => LABEL format
+        assert!(result.starts_with("USERS\t"));
+        // All field values should be present, tab-separated
+        assert!(result.contains("arn:aws:iam::12345:user/testuser1"));
+        assert!(result.contains("2013-02-12T19:08:52Z"));
+        assert!(result.contains("EXAMPLEUSERID"));
+        assert!(result.contains("testuser-50"));
+        // Should be a single line
+        assert_eq!(result.lines().count(), 1);
+    }
+
+    // ========================================================================
+    // awscli parity: STS get-caller-identity
+    // ========================================================================
+
+    #[test]
+    fn test_should_format_sts_get_caller_identity() {
+        let value = json!({
+            "UserId": "AIDAEXAMPLE",
+            "Account": "123456789012",
+            "Arn": "arn:aws:iam::123456789012:user/testuser"
+        });
+        let result = format_text(&value);
+        // Flat object (multiple keys, not single-key-with-list) => tab-separated
+        let lines: Vec<&str> = result.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let parts: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(parts.len(), 3);
+    }
+
+    // ========================================================================
+    // awscli parity: single-key list patterns
+    // ========================================================================
+
+    #[test]
+    fn test_should_format_bucket_list_with_label() {
         let value = json!({
             "Buckets": [
                 {"Name": "bucket-1", "CreationDate": "2024-01-01"},
                 {"Name": "bucket-2", "CreationDate": "2024-06-15"}
             ]
         });
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = format_text(&value);
         let lines: Vec<&str> = result.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("BUCKETS\t"));
@@ -208,66 +225,45 @@ mod tests {
     }
 
     #[test]
-    fn test_should_format_single_list_with_scalar_items() {
+    fn test_should_format_scalar_list_with_label() {
         let value = json!({"SecurityGroupIds": ["sg-001", "sg-002", "sg-003"]});
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = format_text(&value);
         assert!(result.contains("SECURITYGROUPIDS"));
         assert!(result.contains("sg-001"));
+        assert!(result.contains("sg-002"));
+        assert!(result.contains("sg-003"));
+    }
+
+    // ========================================================================
+    // awscli parity: empty containers
+    // ========================================================================
+
+    #[test]
+    fn test_should_format_empty_array_as_nothing() {
+        assert_eq!(format_text(&json!([])), "");
     }
 
     #[test]
-    fn test_should_format_sts_get_caller_identity_response() {
-        let value = json!({
-            "UserId": "AIDAEXAMPLE",
-            "Account": "123456789012",
-            "Arn": "arn:aws:iam::123456789012:user/testuser"
-        });
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        // Flat object => tab-separated values on a single line
-        let lines: Vec<&str> = result.lines().collect();
-        assert_eq!(lines.len(), 1);
-        let parts: Vec<&str> = lines[0].split('\t').collect();
-        assert_eq!(parts.len(), 3);
+    fn test_should_format_array_items_on_separate_lines() {
+        assert_eq!(format_text(&json!(["a", "b", "c"])), "a\nb\nc\n");
     }
 
+    // ========================================================================
+    // awscli parity: multi-key objects (not label format)
+    // ========================================================================
+
     #[test]
-    fn test_should_format_object_with_multi_key_not_as_label() {
-        // Multiple keys => flat object mode, not label mode
+    fn test_should_format_multi_key_object_as_tab_separated() {
         let value = json!({"A": [1, 2], "B": "test"});
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        // Should NOT be in LABEL mode since there are multiple keys
+        let result = format_text(&value);
+        // Multiple keys => flat object mode, not label mode
         assert!(!result.contains("A\t"));
         assert!(result.contains('\t'));
     }
 
-    #[test]
-    fn test_should_format_empty_array_as_nothing() {
-        let value = json!([]);
-        let mut output = Vec::new();
-        TextFormatter.format(&value, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_should_format_nested_array_in_cell_as_bracket_notation() {
-        let cell = value_to_text_cell(&json!(["a", "b"]));
-        assert_eq!(cell, "[a, b]");
-    }
-
-    #[test]
-    fn test_should_format_nested_object_in_cell_as_json() {
-        let cell = value_to_text_cell(&json!({"key": "val"}));
-        // Nested objects serialize as compact JSON
-        assert!(cell.contains("key"));
-        assert!(cell.contains("val"));
-    }
+    // ========================================================================
+    // Cell conversion tests
+    // ========================================================================
 
     #[test]
     fn test_should_format_null_cell() {
@@ -275,8 +271,30 @@ mod tests {
     }
 
     #[test]
-    fn test_should_format_boolean_cell() {
+    fn test_should_format_boolean_cells() {
         assert_eq!(value_to_text_cell(&json!(true)), "True");
         assert_eq!(value_to_text_cell(&json!(false)), "False");
+    }
+
+    #[test]
+    fn test_should_format_array_cell_as_bracket_notation() {
+        assert_eq!(value_to_text_cell(&json!(["a", "b"])), "[a, b]");
+    }
+
+    #[test]
+    fn test_should_format_object_cell_as_json() {
+        let cell = value_to_text_cell(&json!({"key": "val"}));
+        assert!(cell.contains("key"));
+        assert!(cell.contains("val"));
+    }
+
+    #[test]
+    fn test_should_format_number_cell() {
+        assert_eq!(value_to_text_cell(&json!(42)), "42");
+    }
+
+    #[test]
+    fn test_should_format_string_cell() {
+        assert_eq!(value_to_text_cell(&json!("hello")), "hello");
     }
 }

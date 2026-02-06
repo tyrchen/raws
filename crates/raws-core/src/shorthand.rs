@@ -103,6 +103,9 @@ impl ShorthandParser {
             let pos = self.index;
             self.expect(',')?;
             self.consume_whitespace();
+            if self.at_eof() {
+                return Err(self.syntax_error("key name", "EOF"));
+            }
             let (key, val) = self.parse_keyval()?;
             if map.contains_key(&key) {
                 return Err(ShorthandError::DuplicateKey {
@@ -174,8 +177,18 @@ impl ShorthandParser {
             return Ok(Value::String(first));
         }
 
+        let comma_pos = self.index;
         self.index += 1; // skip comma
         self.consume_whitespace();
+
+        // Reject trailing comma (nothing after comma)
+        if self.at_eof() {
+            return Err(ShorthandError::Syntax {
+                position: comma_pos,
+                expected: "value".to_string(),
+                found: "EOF".to_string(),
+            });
+        }
 
         // Collect list values.
         let mut csv_list = vec![Value::String(first.clone())];
@@ -309,6 +322,7 @@ impl ShorthandParser {
         match self.current() {
             '\'' => self.parse_single_quoted(),
             '"' => self.parse_double_quoted(),
+            '=' => Err(self.syntax_error("value", "=")),
             _ => Ok(self.parse_unquoted_value()),
         }
     }
@@ -500,85 +514,580 @@ mod tests {
         ShorthandParser::new().parse(input).unwrap()
     }
 
+    fn parse_err(input: &str) -> ShorthandError {
+        ShorthandParser::new().parse(input).unwrap_err()
+    }
+
+    // ========================================================================
+    // Basic key-value parsing (ported from awscli test_shorthand.py)
+    // ========================================================================
+
     #[test]
     fn test_should_parse_simple_key_value() {
-        assert_eq!(parse("Name=test"), json!({"Name": "test"}));
+        assert_eq!(parse("foo=bar"), json!({"foo": "bar"}));
     }
 
     #[test]
     fn test_should_parse_multiple_key_values() {
         assert_eq!(
-            parse("Name=test,Region=us-east-1"),
-            json!({"Name": "test", "Region": "us-east-1"})
+            parse("foo=bar,baz=qux"),
+            json!({"foo": "bar", "baz": "qux"})
         );
     }
+
+    #[test]
+    fn test_should_parse_three_key_values() {
+        assert_eq!(parse("a=b,c=d,e=f"), json!({"a": "b", "c": "d", "e": "f"}));
+    }
+
+    // ========================================================================
+    // Empty values (awscli parity)
+    // ========================================================================
 
     #[test]
     fn test_should_parse_empty_value() {
-        assert_eq!(parse("Name="), json!({"Name": ""}));
+        assert_eq!(parse("foo="), json!({"foo": ""}));
     }
 
     #[test]
-    fn test_should_parse_csv_list() {
-        assert_eq!(parse("Values=a,b,c"), json!({"Values": ["a", "b", "c"]}));
+    fn test_should_parse_multiple_empty_values() {
+        assert_eq!(parse("foo=,bar="), json!({"foo": "", "bar": ""}));
+    }
+
+    // ========================================================================
+    // Unicode values (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_unicode_value() {
+        assert_eq!(parse("foo=\u{2713}"), json!({"foo": "\u{2713}"}));
     }
 
     #[test]
-    fn test_should_parse_explicit_list() {
+    fn test_should_parse_unicode_csv_values() {
         assert_eq!(
-            parse("Tags=[one,two,three]"),
-            json!({"Tags": ["one", "two", "three"]})
+            parse("foo=\u{2713},\u{2713}"),
+            json!({"foo": ["\u{2713}", "\u{2713}"]})
+        );
+    }
+
+    // ========================================================================
+    // CSV list values (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_csv_list_two_items() {
+        assert_eq!(parse("foo=a,b"), json!({"foo": ["a", "b"]}));
+    }
+
+    #[test]
+    fn test_should_parse_csv_list_three_items() {
+        assert_eq!(parse("foo=a,b,c"), json!({"foo": ["a", "b", "c"]}));
+    }
+
+    #[test]
+    fn test_should_parse_csv_list_with_multiple_keys() {
+        assert_eq!(
+            parse("foo=a,b,bar=c,d"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
         );
     }
 
     #[test]
-    fn test_should_parse_hash_literal() {
+    fn test_should_parse_csv_list_three_items_with_multiple_keys() {
         assert_eq!(
-            parse("Tag={Key=Name,Value=MyServer}"),
-            json!({"Tag": {"Key": "Name", "Value": "MyServer"}})
+            parse("foo=a,b,c,bar=d,e,f"),
+            json!({"foo": ["a", "b", "c"], "bar": ["d", "e", "f"]})
+        );
+    }
+
+    // ========================================================================
+    // Spaces in values (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_space_in_value() {
+        assert_eq!(
+            parse("foo=a,b=with space"),
+            json!({"foo": "a", "b": "with space"})
         );
     }
 
     #[test]
-    fn test_should_parse_nested_structures() {
-        let result = parse("Filters=[{Name=state,Values=[running,stopped]}]");
-        let expected = json!({
-            "Filters": [
-                {"Name": "state", "Values": ["running", "stopped"]}
-            ]
-        });
-        assert_eq!(result, expected);
+    fn test_should_trim_trailing_spaces() {
+        assert_eq!(
+            parse("foo=a,b=with trailing space  "),
+            json!({"foo": "a", "b": "with trailing space"})
+        );
     }
+
+    #[test]
+    fn test_should_parse_value_with_leading_space() {
+        assert_eq!(parse("foo=first space"), json!({"foo": "first space"}));
+    }
+
+    #[test]
+    fn test_should_parse_multiple_keys_with_spaces_in_values() {
+        assert_eq!(
+            parse("foo=a space,bar=a space,baz=a space"),
+            json!({"foo": "a space", "bar": "a space", "baz": "a space"})
+        );
+    }
+
+    // ========================================================================
+    // Special characters in key names (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_dash_in_key_name() {
+        assert_eq!(parse("with-dash=bar"), json!({"with-dash": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_underscore_in_key_name() {
+        assert_eq!(
+            parse("with_underscore=bar"),
+            json!({"with_underscore": "bar"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_dot_in_key_name() {
+        assert_eq!(parse("with.dot=bar"), json!({"with.dot": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_hash_in_key_name() {
+        assert_eq!(parse("#key=value"), json!({"#key": "value"}));
+    }
+
+    #[test]
+    fn test_should_parse_slash_in_key_name() {
+        assert_eq!(parse("some/thing=value"), json!({"some/thing": "value"}));
+    }
+
+    #[test]
+    fn test_should_parse_colon_in_key_name() {
+        assert_eq!(
+            parse("aws:service:region:124:foo/bar=baz"),
+            json!({"aws:service:region:124:foo/bar": "baz"})
+        );
+    }
+
+    // ========================================================================
+    // Explicit lists (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_empty_explicit_list() {
+        assert_eq!(parse("foo=[]"), json!({"foo": []}));
+    }
+
+    #[test]
+    fn test_should_parse_single_item_explicit_list() {
+        assert_eq!(parse("foo=[a]"), json!({"foo": ["a"]}));
+    }
+
+    #[test]
+    fn test_should_parse_two_item_explicit_list() {
+        assert_eq!(parse("foo=[a,b]"), json!({"foo": ["a", "b"]}));
+    }
+
+    #[test]
+    fn test_should_parse_three_item_explicit_list() {
+        assert_eq!(parse("foo=[a,b,c]"), json!({"foo": ["a", "b", "c"]}));
+    }
+
+    #[test]
+    fn test_should_parse_explicit_list_followed_by_csv() {
+        assert_eq!(
+            parse("foo=[a,b],bar=c,d"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_two_explicit_lists() {
+        assert_eq!(
+            parse("foo=[a,b],bar=[c,d]"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_csv_followed_by_explicit_list() {
+        assert_eq!(
+            parse("foo=a,b,bar=[c,d]"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_explicit_list_with_equals_in_values() {
+        assert_eq!(parse("foo=[a=b,c=d]"), json!({"foo": ["a=b", "c=d"]}));
+    }
+
+    #[test]
+    fn test_should_parse_explicit_list_with_whitespace() {
+        assert_eq!(
+            parse("foo=[ a , b  , c  ]"),
+            json!({"foo": ["a", "b", "c"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_explicit_list_with_whitespace_around_equals() {
+        assert_eq!(
+            parse("foo  =  [ a , b  , c  ]"),
+            json!({"foo": ["a", "b", "c"]})
+        );
+    }
+
+    // ========================================================================
+    // Single-quoted strings (awscli parity)
+    // ========================================================================
 
     #[test]
     fn test_should_parse_single_quoted_value() {
-        assert_eq!(parse("Name='hello world'"), json!({"Name": "hello world"}));
+        assert_eq!(parse("foo='bar'"), json!({"foo": "bar"}));
     }
 
     #[test]
-    fn test_should_parse_double_quoted_value() {
+    fn test_should_parse_single_quoted_value_with_comma() {
+        assert_eq!(parse("foo='bar,baz'"), json!({"foo": "bar,baz"}));
+    }
+
+    #[test]
+    fn test_should_parse_single_quoted_csv_values() {
+        assert_eq!(parse("foo='bar','baz'"), json!({"foo": ["bar", "baz"]}));
+    }
+
+    #[test]
+    fn test_should_parse_mixed_quoted_and_unquoted_csv() {
+        assert_eq!(parse("foo=bar,'baz'"), json!({"foo": ["bar", "baz"]}));
+    }
+
+    #[test]
+    fn test_should_parse_quoted_value_with_equals_sign() {
         assert_eq!(
-            parse("Name=\"hello world\""),
-            json!({"Name": "hello world"})
+            parse("foo=bar,'baz=qux'"),
+            json!({"foo": ["bar", "baz=qux"]})
         );
     }
 
     #[test]
-    fn test_should_handle_escaped_comma() {
-        assert_eq!(parse("Value=a\\,b"), json!({"Value": "a,b"}));
+    fn test_should_parse_quoted_value_with_option_syntax() {
+        assert_eq!(
+            parse("foo=bar,'--option=bar space'"),
+            json!({"foo": ["bar", "--option=bar space"]})
+        );
     }
 
     #[test]
-    fn test_should_parse_mixed_key_values_and_list() {
-        // foo=a,b,bar=c should parse as foo=["a", "b"] and bar="c"
-        // This tests the backtracking behavior.
-        let result = parse("foo=a,b,bar=c");
-        assert_eq!(result, json!({"foo": ["a", "b"], "bar": "c"}));
+    fn test_should_parse_escaped_single_quote() {
+        assert_eq!(parse("foo='bar\\'baz'"), json!({"foo": "bar'baz"}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_backslash_in_single_quoted() {
+        assert_eq!(parse("foo='bar\\\\baz'"), json!({"foo": "bar\\baz"}));
+    }
+
+    // ========================================================================
+    // Double-quoted strings (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_double_quoted_value() {
+        assert_eq!(parse("foo=\"bar\""), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_double_quoted_value_with_comma() {
+        assert_eq!(parse("foo=\"bar,baz\""), json!({"foo": "bar,baz"}));
+    }
+
+    #[test]
+    fn test_should_parse_double_quoted_csv_values() {
+        assert_eq!(parse("foo=\"bar\",\"baz\""), json!({"foo": ["bar", "baz"]}));
+    }
+
+    #[test]
+    fn test_should_parse_mixed_unquoted_and_double_quoted() {
+        assert_eq!(
+            parse("foo=bar,\"baz=qux\""),
+            json!({"foo": ["bar", "baz=qux"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_double_quoted_option_syntax() {
+        assert_eq!(
+            parse("foo=bar,\"--option=bar space\""),
+            json!({"foo": ["bar", "--option=bar space"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_escaped_double_quote() {
+        assert_eq!(parse("foo=\"bar\\\"baz\""), json!({"foo": "bar\"baz"}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_backslash_in_double_quoted() {
+        assert_eq!(parse("foo=\"bar\\\\baz\""), json!({"foo": "bar\\baz"}));
+    }
+
+    // ========================================================================
+    // Escaped commas (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_escaped_comma_in_value() {
+        assert_eq!(parse("foo=a\\,b"), json!({"foo": "a,b"}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_comma_at_end() {
+        assert_eq!(parse("foo=a\\,"), json!({"foo": "a,"}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_comma_only() {
+        assert_eq!(parse("foo=\\,"), json!({"foo": ","}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_comma_in_csv_list() {
+        assert_eq!(parse("foo=a,b\\,c"), json!({"foo": ["a", "b,c"]}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_comma_at_end_of_csv() {
+        assert_eq!(parse("foo=a,b\\,"), json!({"foo": ["a", "b,"]}));
+    }
+
+    #[test]
+    fn test_should_parse_escaped_comma_at_start_of_csv_item() {
+        assert_eq!(parse("foo=a,\\,bc"), json!({"foo": ["a", ",bc"]}));
+    }
+
+    // ========================================================================
+    // Whitespace handling around = and , (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_space_after_equals() {
+        assert_eq!(parse("foo= bar"), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_space_before_equals() {
+        assert_eq!(parse("foo =bar"), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_spaces_around_equals() {
+        assert_eq!(parse("foo = bar"), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_multiple_spaces_around_equals() {
+        assert_eq!(parse("foo  =   bar"), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_spaces_around_equals_and_commas() {
+        assert_eq!(
+            parse("foo = bar,baz = qux"),
+            json!({"foo": "bar", "baz": "qux"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_multiple_spaces_around_all_delimiters() {
+        assert_eq!(
+            parse("a = b,  c = d , e = f"),
+            json!({"a": "b", "c": "d", "e": "f"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_space_with_empty_value() {
+        assert_eq!(parse("foo = "), json!({"foo": ""}));
+    }
+
+    #[test]
+    fn test_should_parse_spaces_in_csv_values() {
+        assert_eq!(
+            parse("a=b,c=  d,  e,  f"),
+            json!({"a": "b", "c": ["d", "e", "f"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_aws_filter_pattern_with_spaces() {
+        assert_eq!(
+            parse("Name=foo,Values=  a  ,  b  ,  c  "),
+            json!({"Name": "foo", "Values": ["a", "b", "c"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_aws_filter_pattern_with_mixed_spaces() {
+        assert_eq!(
+            parse("Name=foo,Values= a,  b  ,  c"),
+            json!({"Name": "foo", "Values": ["a", "b", "c"]})
+        );
+    }
+
+    // ========================================================================
+    // Newlines between values (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_newline_between_key_values() {
+        assert_eq!(
+            parse("Name=foo,\nValues=a,b,c"),
+            json!({"Name": "foo", "Values": ["a", "b", "c"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_multiple_newlines_between_pairs() {
+        assert_eq!(
+            parse("A=b,\nC=d,\nE=f\n"),
+            json!({"A": "b", "C": "d", "E": "f"})
+        );
+    }
+
+    // ========================================================================
+    // Hash literals (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_hash_literal_simple() {
+        assert_eq!(
+            parse("Name={foo=bar,baz=qux}"),
+            json!({"Name": {"foo": "bar", "baz": "qux"}})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_hash_with_list_value() {
+        assert_eq!(
+            parse("Name={foo=[a,b,c],bar=baz}"),
+            json!({"Name": {"foo": ["a", "b", "c"], "bar": "baz"}})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_hash_followed_by_key_value() {
+        assert_eq!(
+            parse("Name={foo=bar},Bar=baz"),
+            json!({"Name": {"foo": "bar"}, "Bar": "baz"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_key_value_followed_by_hash() {
+        assert_eq!(
+            parse("Bar=baz,Name={foo=bar}"),
+            json!({"Bar": "baz", "Name": {"foo": "bar"}})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_nested_hash() {
+        assert_eq!(parse("a={b={c=d}}"), json!({"a": {"b": {"c": "d"}}}));
+    }
+
+    #[test]
+    fn test_should_parse_deeply_nested_hash() {
+        assert_eq!(
+            parse("a={b={c=d,e=f},g=h}"),
+            json!({"a": {"b": {"c": "d", "e": "f"}, "g": "h"}})
+        );
+    }
+
+    // ========================================================================
+    // Combined lists and hashes (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_list_of_hashes() {
+        assert_eq!(
+            parse("Name=[{foo=bar}, {baz=qux}]"),
+            json!({"Name": [{"foo": "bar"}, {"baz": "qux"}]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_list_of_hashes_with_list_values() {
+        assert_eq!(
+            parse("Name=[{foo=[a,b]}, {bar=[c,d]}]"),
+            json!({"Name": [{"foo": ["a", "b"]}, {"bar": ["c", "d"]}]})
+        );
+    }
+
+    // ========================================================================
+    // Error cases (ported from awscli test_error_parsing)
+    // ========================================================================
+
+    #[test]
+    fn test_should_reject_bare_key_without_value() {
+        assert!(ShorthandParser::new().parse("foo").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_unclosed_double_quote() {
+        assert!(ShorthandParser::new().parse("foo=\"bar").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_leading_double_quote_on_key() {
+        assert!(ShorthandParser::new().parse("\"foo=bar").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_unclosed_single_quote() {
+        assert!(ShorthandParser::new().parse("foo='bar").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_unclosed_bracket() {
+        assert!(ShorthandParser::new().parse("foo=[bar").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_unclosed_brace() {
+        assert!(ShorthandParser::new().parse("foo={bar").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_brace_without_equals() {
+        // foo={bar} is invalid because bar has no =value
+        assert!(ShorthandParser::new().parse("foo={bar}").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_unclosed_brace_with_key_value() {
+        assert!(ShorthandParser::new().parse("foo={bar=bar").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_trailing_comma() {
+        assert!(ShorthandParser::new().parse("foo=bar,").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_double_equals() {
+        assert!(ShorthandParser::new().parse("foo==bar,\nbar=baz").is_err());
     }
 
     #[test]
     fn test_should_reject_duplicate_keys() {
-        let result = ShorthandParser::new().parse("Name=a,Name=b");
+        let result = ShorthandParser::new().parse("foo=bar,foo=qux");
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -586,21 +1095,34 @@ mod tests {
         ));
     }
 
+    // ========================================================================
+    // Backtracking timeout protection (awscli parity)
+    // ========================================================================
+
     #[test]
-    fn test_should_parse_escaped_quotes_in_single_quoted() {
-        assert_eq!(parse("Name='it\\'s'"), json!({"Name": "it's"}));
+    fn test_should_reject_unclosed_double_quote_with_backslashes() {
+        let input = format!("foo=\"{}", "\\".repeat(100));
+        assert!(ShorthandParser::new().parse(&input).is_err());
     }
 
     #[test]
-    fn test_should_parse_escaped_quotes_in_double_quoted() {
-        assert_eq!(
-            parse("Name=\"say \\\"hi\\\"\""),
-            json!({"Name": "say \"hi\""})
-        );
+    fn test_should_reject_unclosed_single_quote_with_backslashes() {
+        let input = format!("foo='{}", "\\".repeat(100));
+        assert!(ShorthandParser::new().parse(&input).is_err());
+    }
+
+    // ========================================================================
+    // Mixed backtracking with key-value pairs (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_mixed_csv_and_key_values() {
+        let result = parse("foo=a,b,bar=c");
+        assert_eq!(result, json!({"foo": ["a", "b"], "bar": "c"}));
     }
 
     #[test]
-    fn test_should_parse_complex_filters() {
+    fn test_should_parse_filter_with_csv_values() {
         let input = "Name=instance-state-name,Values=running";
         let result = parse(input);
         assert_eq!(
@@ -610,14 +1132,37 @@ mod tests {
     }
 
     #[test]
-    fn test_should_parse_empty_list() {
-        assert_eq!(parse("Items=[]"), json!({"Items": []}));
+    fn test_should_parse_filter_with_multiple_csv_values() {
+        let input = "Name=instance-state-name,Values=running,stopped";
+        let result = parse(input);
+        assert_eq!(
+            result,
+            json!({"Name": "instance-state-name", "Values": ["running", "stopped"]})
+        );
     }
+
+    // ========================================================================
+    // Empty hash (awscli parity)
+    // ========================================================================
 
     #[test]
     fn test_should_parse_empty_hash() {
         assert_eq!(parse("Tag={}"), json!({"Tag": {}}));
     }
+
+    // ========================================================================
+    // Empty list with comma elements (awscli parity)
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_explicit_list_with_empty_items() {
+        // foo=[,,] should produce two empty strings (three positions, two commas)
+        assert_eq!(parse("foo=[,,]"), json!({"foo": ["", ""]}));
+    }
+
+    // ========================================================================
+    // Display tests
+    // ========================================================================
 
     #[test]
     fn test_should_display_syntax_error() {
@@ -637,5 +1182,74 @@ mod tests {
             position: 10,
         };
         assert!(err.to_string().contains("duplicate key 'Name'"));
+    }
+
+    #[test]
+    fn test_should_display_parser() {
+        let parser = ShorthandParser::new();
+        assert_eq!(format!("{parser}"), "ShorthandParser");
+    }
+
+    #[test]
+    fn test_should_debug_parser() {
+        let parser = ShorthandParser::new();
+        let debug = format!("{parser:?}");
+        assert!(debug.contains("ShorthandParser"));
+    }
+
+    #[test]
+    fn test_should_use_default_constructor() {
+        let parser = ShorthandParser::default();
+        let result = parser.parse("foo=bar").unwrap();
+        assert_eq!(result, json!({"foo": "bar"}));
+    }
+
+    // ========================================================================
+    // P1 regression targets: @= file reference syntax (audit gap #7)
+    // Un-ignore these when @= syntax is implemented
+    // ========================================================================
+
+    #[test]
+    #[ignore = "P1: @= file reference syntax not yet implemented (audit gap #7)"]
+    fn test_should_parse_at_equals_as_regular_key_value() {
+        // awscli: foo@=bar behaves like foo=bar for non-file values
+        assert_eq!(parse("foo@=bar"), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    #[ignore = "P1: @= file reference syntax not yet implemented (audit gap #7)"]
+    fn test_should_parse_at_equals_mixed_with_regular() {
+        // awscli: mixing @= and = keys
+        assert_eq!(
+            parse("foo@=a,b,bar=c,d"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
+    }
+
+    #[test]
+    #[ignore = "P1: @= file reference syntax not yet implemented (audit gap #7)"]
+    fn test_should_parse_at_equals_in_hash() {
+        assert_eq!(
+            parse("Bar@=baz,Name={foo@=bar}"),
+            json!({"Bar": "baz", "Name": {"foo": "bar"}})
+        );
+    }
+
+    #[test]
+    #[ignore = "P1: @= file reference syntax not yet implemented (audit gap #7)"]
+    fn test_should_parse_at_equals_in_list_of_hashes() {
+        assert_eq!(
+            parse("Name=[{foo@=bar}, {baz=qux}]"),
+            json!({"Name": [{"foo": "bar"}, {"baz": "qux"}]})
+        );
+    }
+
+    #[test]
+    #[ignore = "P1: @= file reference syntax not yet implemented (audit gap #7)"]
+    fn test_should_parse_at_equals_with_explicit_list() {
+        assert_eq!(
+            parse("foo=[a,b],bar@=[c,d]"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
     }
 }

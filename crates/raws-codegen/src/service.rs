@@ -701,7 +701,7 @@ pub fn generate_service_module(service: &ParsedService) -> String {
     e.blank();
     e.line("use anyhow::{Context, Result};");
     e.line("use clap::{Command, Arg, ArgMatches, ArgAction};");
-    e.line("use raws_core::{AwsContext, IntoOpt};");
+    e.line("use raws_core::{AwsContext, IntoOpt, resolve_param_value};");
     e.line("use tracing::debug;");
     e.blank();
 
@@ -1340,14 +1340,20 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
         CliArgType::String => {
             if arg.required {
                 e.line(&format!(
-                    "let {var}_val: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                    "let {var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                ));
+                e.line(&format!(
+                    "let {var}_val = String::from_utf8(resolve_param_value(&{var}_raw)?).context(\"--{flag} file is not valid UTF-8\")?;"
                 ));
                 e.line(&format!("builder = builder.{setter}({var}_val);"));
             } else {
                 e.block(
-                    &format!("if let Some({var}_val) = matches.get_one::<String>(\"{flag}\")"),
+                    &format!("if let Some({var}_raw) = matches.get_one::<String>(\"{flag}\")"),
                     |e| {
-                        e.line(&format!("builder = builder.{setter}({var}_val.clone());"));
+                        e.line(&format!(
+                            "let {var}_val = String::from_utf8(resolve_param_value({var}_raw)?).context(\"--{flag} file is not valid UTF-8\")?;"
+                        ));
+                        e.line(&format!("builder = builder.{setter}({var}_val);"));
                     },
                 );
             }
@@ -1355,17 +1361,17 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
         CliArgType::Blob => {
             if arg.required {
                 e.line(&format!(
-                    "let {var}_val: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                    "let {var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
                 ));
                 e.line(&format!(
-                    "builder = builder.{setter}(aws_smithy_types::Blob::new({var}_val.into_bytes()));"
+                    "builder = builder.{setter}(aws_smithy_types::Blob::new(resolve_param_value(&{var}_raw)?));"
                 ));
             } else {
                 e.block(
-                    &format!("if let Some({var}_val) = matches.get_one::<String>(\"{flag}\")"),
+                    &format!("if let Some({var}_raw) = matches.get_one::<String>(\"{flag}\")"),
                     |e| {
                         e.line(&format!(
-                            "builder = builder.{setter}(aws_smithy_types::Blob::new({var}_val.as_bytes().to_vec()));"
+                            "builder = builder.{setter}(aws_smithy_types::Blob::new(resolve_param_value({var}_raw)?));"
                         ));
                     },
                 );
@@ -1375,17 +1381,17 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             // Streaming inputs require ByteStream, not Blob.
             if arg.required {
                 e.line(&format!(
-                    "let {var}_val: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                    "let {var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
                 ));
                 e.line(&format!(
-                    "builder = builder.{setter}(aws_smithy_types::byte_stream::ByteStream::from({var}_val.into_bytes()));"
+                    "builder = builder.{setter}(aws_smithy_types::byte_stream::ByteStream::from(resolve_param_value(&{var}_raw)?));"
                 ));
             } else {
                 e.block(
-                    &format!("if let Some({var}_val) = matches.get_one::<String>(\"{flag}\")"),
+                    &format!("if let Some({var}_raw) = matches.get_one::<String>(\"{flag}\")"),
                     |e| {
                         e.line(&format!(
-                            "builder = builder.{setter}(aws_smithy_types::byte_stream::ByteStream::from({var}_val.as_bytes().to_vec()));"
+                            "builder = builder.{setter}(aws_smithy_types::byte_stream::ByteStream::from(resolve_param_value({var}_raw)?));"
                         ));
                     },
                 );
@@ -1558,9 +1564,13 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             // Complex type arguments (structures, maps, complex lists).
             // AWS SDK types don't implement serde::Deserialize, so we accept
             // the JSON string but log it. Full SDK forwarding to be added later.
+            // The file:// and fileb:// protocols are resolved so users can load JSON from files.
             if arg.required {
                 e.line(&format!(
-                    "let _{var}_json: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                    "let _{var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                ));
+                e.line(&format!(
+                    "let _{var}_json = String::from_utf8(resolve_param_value(&_{var}_raw)?).context(\"--{flag} file is not valid UTF-8\")?;"
                 ));
                 e.line(&format!(
                     "debug!(\"complex input for --{flag} accepted but not yet forwarded to SDK\");"
@@ -1568,9 +1578,12 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             } else {
                 e.block(
                     &format!(
-                        "if let Some(_{var}_json) = matches.get_one::<String>(\"{flag}\")"
+                        "if let Some(_{var}_raw) = matches.get_one::<String>(\"{flag}\")"
                     ),
                     |e| {
+                        e.line(&format!(
+                            "let _{var}_json = String::from_utf8(resolve_param_value(_{var}_raw)?).context(\"--{flag} file is not valid UTF-8\")?;"
+                        ));
                         e.line(&format!(
                             "debug!(\"complex input for --{flag} accepted but not yet forwarded to SDK\");"
                         ));

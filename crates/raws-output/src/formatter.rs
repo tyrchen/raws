@@ -66,41 +66,38 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn fmt(value: &Value, format: &str, query: Option<&str>) -> String {
+        let mut output = Vec::new();
+        format_output(value, format, query, &mut output).unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    // ========================================================================
+    // Basic format dispatch
+    // ========================================================================
+
     #[test]
     fn test_should_format_json_output() {
-        let value = json!({"Name": "test"});
-        let mut output = Vec::new();
-        format_output(&value, "json", None, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(&json!({"Name": "test"}), "json", None);
         assert!(result.contains("\"Name\": \"test\""));
     }
 
     #[test]
     fn test_should_format_yaml_output() {
-        let value = json!({"Name": "test", "Count": 42});
-        let mut output = Vec::new();
-        format_output(&value, "yaml", None, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(&json!({"Name": "test", "Count": 42}), "yaml", None);
         assert!(result.contains("Name: test"));
         assert!(result.contains("Count: 42"));
     }
 
     #[test]
     fn test_should_format_text_output_for_simple_object() {
-        let value = json!({"Name": "test", "Id": "123"});
-        let mut output = Vec::new();
-        format_output(&value, "text", None, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
-        // Text format produces tab-separated key values
+        let result = fmt(&json!({"Name": "test", "Id": "123"}), "text", None);
         assert!(!result.is_empty());
     }
 
     #[test]
     fn test_should_format_table_output() {
-        let value = json!([{"Name": "a"}, {"Name": "b"}]);
-        let mut output = Vec::new();
-        format_output(&value, "table", None, &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(&json!([{"Name": "a"}, {"Name": "b"}]), "table", None);
         assert!(result.contains("Name"));
         assert!(result.contains("a"));
         assert!(result.contains("b"));
@@ -109,22 +106,22 @@ mod tests {
     #[test]
     fn test_should_default_unknown_format_to_json() {
         let value = json!({"Key": "value"});
-        let mut json_output = Vec::new();
-        format_output(&value, "json", None, &mut json_output).unwrap();
-
-        let mut unknown_output = Vec::new();
-        format_output(&value, "unknown_format", None, &mut unknown_output).unwrap();
-
-        // Unknown format should fall back to JSON
-        assert_eq!(json_output, unknown_output);
+        let json_out = fmt(&value, "json", None);
+        let unknown_out = fmt(&value, "unknown_format", None);
+        assert_eq!(json_out, unknown_out);
     }
 
+    // ========================================================================
+    // JMESPath query integration (awscli parity)
+    // ========================================================================
+
     #[test]
-    fn test_should_apply_query_before_formatting() {
-        let value = json!({"Account": "123456", "UserId": "AIDA"});
-        let mut output = Vec::new();
-        format_output(&value, "json", Some("Account"), &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+    fn test_should_apply_query_before_json_formatting() {
+        let result = fmt(
+            &json!({"Account": "123456", "UserId": "AIDA"}),
+            "json",
+            Some("Account"),
+        );
         assert!(result.contains("123456"));
         assert!(!result.contains("AIDA"));
     }
@@ -139,42 +136,163 @@ mod tests {
 
     #[test]
     fn test_should_apply_query_and_format_as_text() {
-        let value = json!({"Items": [{"Name": "a"}, {"Name": "b"}]});
-        let mut output = Vec::new();
-        format_output(&value, "text", Some("Items[*].Name"), &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(
+            &json!({"Items": [{"Name": "a"}, {"Name": "b"}]}),
+            "text",
+            Some("Items[*].Name"),
+        );
         assert!(result.contains("a"));
         assert!(result.contains("b"));
     }
 
     #[test]
     fn test_should_format_query_result_null_as_json() {
-        let value = json!({"Key": "value"});
-        let mut output = Vec::new();
-        format_output(&value, "json", Some("Missing"), &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(&json!({"Key": "value"}), "json", Some("Missing"));
         assert_eq!(result.trim(), "null");
     }
 
     #[test]
     fn test_should_format_yaml_with_query() {
-        let value = json!({"Items": [{"Name": "a"}, {"Name": "b"}]});
-        let mut output = Vec::new();
-        format_output(&value, "yaml", Some("Items[0].Name"), &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(
+            &json!({"Items": [{"Name": "a"}, {"Name": "b"}]}),
+            "yaml",
+            Some("Items[0].Name"),
+        );
         assert!(result.contains("a"));
         assert!(!result.contains("b"));
     }
 
     #[test]
     fn test_should_apply_query_and_format_as_table() {
-        let value = json!({
-            "Reservations": [{"InstanceId": "i-001"}, {"InstanceId": "i-002"}]
-        });
-        let mut output = Vec::new();
-        format_output(&value, "table", Some("Reservations"), &mut output).unwrap();
-        let result = String::from_utf8(output).unwrap();
+        let result = fmt(
+            &json!({"Reservations": [{"InstanceId": "i-001"}, {"InstanceId": "i-002"}]}),
+            "table",
+            Some("Reservations"),
+        );
         assert!(result.contains("i-001"));
         assert!(result.contains("i-002"));
+    }
+
+    // ========================================================================
+    // awscli parity: JMESPath query with all formats
+    // ========================================================================
+
+    #[test]
+    fn test_should_apply_jmespath_user_names_query_json() {
+        // Ported from awscli test_jmespath_json_response
+        let value = json!({
+            "Users": [
+                {"UserName": "testuser-50", "UserId": "AIDA1"},
+                {"UserName": "testuser-51", "UserId": "AIDA2"}
+            ]
+        });
+        let result = fmt(&value, "json", Some("Users[*].UserName"));
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed, json!(["testuser-50", "testuser-51"]));
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_zero_value_query_json() {
+        // Ported from awscli: "Even though the integer 0 is false-like,
+        // we still should be printing it"
+        let value = json!({"Users": []});
+        let result = fmt(&value, "json", Some("`0`"));
+        assert_eq!(result, "0\n");
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_filter_query_text() {
+        let value = json!({
+            "Instances": [
+                {"InstanceId": "i-001", "State": "running"},
+                {"InstanceId": "i-002", "State": "stopped"},
+                {"InstanceId": "i-003", "State": "running"}
+            ]
+        });
+        let result = fmt(
+            &value,
+            "text",
+            Some("Instances[?State=='running'].InstanceId"),
+        );
+        assert!(result.contains("i-001"));
+        assert!(result.contains("i-003"));
+        assert!(!result.contains("i-002"));
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_filter_query_table() {
+        let value = json!({
+            "Instances": [
+                {"InstanceId": "i-001", "State": "running"},
+                {"InstanceId": "i-002", "State": "stopped"}
+            ]
+        });
+        let result = fmt(&value, "table", Some("Instances[?State=='running']"));
+        assert!(result.contains("i-001"));
+        assert!(!result.contains("i-002"));
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_filter_query_yaml() {
+        let value = json!({
+            "Items": [
+                {"Name": "a", "Active": true},
+                {"Name": "b", "Active": false}
+            ]
+        });
+        let result = fmt(&value, "yaml", Some("Items[?Active==`true`].Name"));
+        assert!(result.contains("a"));
+        assert!(!result.contains("b"));
+    }
+
+    // ========================================================================
+    // awscli parity: empty response handling across formats
+    // ========================================================================
+
+    #[test]
+    fn test_should_produce_empty_output_for_empty_dict_json() {
+        // awscli: empty dict response prints nothing
+        let result = fmt(&json!({}), "json", None);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_should_produce_output_for_empty_list_json() {
+        // awscli: empty list prints "[]\n"
+        let result = fmt(&json!([]), "json", None);
+        assert_eq!(result, "[]\n");
+    }
+
+    #[test]
+    fn test_should_produce_output_for_empty_string_json() {
+        // awscli: empty string prints "\"\"\n"
+        let result = fmt(&json!(""), "json", None);
+        assert_eq!(result, "\"\"\n");
+    }
+
+    // ========================================================================
+    // awscli parity: unicode handling across formats
+    // ========================================================================
+
+    #[test]
+    fn test_should_output_unicode_in_json_without_escaping() {
+        let value = json!({"Name": "\u{2713} check"});
+        let result = fmt(&value, "json", None);
+        assert!(result.contains('\u{2713}'));
+        assert!(!result.contains("\\u2713"));
+    }
+
+    #[test]
+    fn test_should_output_unicode_in_text() {
+        let value = json!({"Name": "\u{2713} check"});
+        let result = fmt(&value, "text", None);
+        assert!(result.contains('\u{2713}'));
+    }
+
+    #[test]
+    fn test_should_output_unicode_in_yaml() {
+        let value = json!({"Name": "\u{2713} check"});
+        let result = fmt(&value, "yaml", None);
+        assert!(result.contains('\u{2713}'));
     }
 }

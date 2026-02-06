@@ -17,7 +17,7 @@ use raws_core::types::OutputFormat;
                   for maximum performance. It provides the same command interface \
                   as `aws` with significantly faster startup and execution times."
 )]
-#[allow(clippy::struct_field_names)]
+#[allow(clippy::struct_field_names, clippy::struct_excessive_bools)]
 pub struct Cli {
     /// The AWS region to use.
     #[arg(long, global = true, env = "AWS_DEFAULT_REGION")]
@@ -47,9 +47,17 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_sign_request: bool,
 
+    /// Do not verify SSL certificates.
+    #[arg(long, global = true)]
+    pub no_verify_ssl: bool,
+
     /// Turn on debug logging.
     #[arg(long, global = true)]
     pub debug: bool,
+
+    /// Disable the CLI output pager.
+    #[arg(long, global = true)]
+    pub no_cli_pager: bool,
 
     /// The CA certificate bundle to use for SSL verification.
     #[arg(long, global = true)]

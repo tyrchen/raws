@@ -7,7 +7,7 @@ use std::io::Write;
 
 use anyhow::{Context, Result};
 use aws_sdk_lambda::primitives::Blob;
-use raws_core::AwsContext;
+use raws_core::{AwsContext, resolve_param_value};
 use tracing::debug;
 
 /// Options for the `lambda invoke` command.
@@ -44,7 +44,7 @@ pub async fn invoke(ctx: &AwsContext, opts: &InvokeOptions) -> Result<()> {
 
     // Set payload if provided.
     if let Some(ref payload_input) = opts.payload {
-        let payload_bytes = resolve_payload(payload_input)?;
+        let payload_bytes = resolve_param_value(payload_input)?;
         builder = builder.payload(Blob::new(payload_bytes));
     }
 
@@ -122,26 +122,13 @@ pub async fn invoke(ctx: &AwsContext, opts: &InvokeOptions) -> Result<()> {
     Ok(())
 }
 
-/// Resolve payload from either inline JSON string or `file://` path.
-fn resolve_payload(input: &str) -> Result<Vec<u8>> {
-    if let Some(file_path) = input.strip_prefix("file://") {
-        std::fs::read(file_path)
-            .with_context(|| format!("failed to read payload file '{file_path}'"))
-    } else if let Some(file_path) = input.strip_prefix("fileb://") {
-        std::fs::read(file_path)
-            .with_context(|| format!("failed to read binary payload file '{file_path}'"))
-    } else {
-        Ok(input.as_bytes().to_vec())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use raws_core::resolve_param_value;
 
     #[test]
     fn test_should_resolve_inline_payload() {
-        let payload = resolve_payload(r#"{"key": "value"}"#).unwrap();
+        let payload = resolve_param_value(r#"{"key": "value"}"#).unwrap();
         assert_eq!(payload, br#"{"key": "value"}"#);
     }
 
@@ -152,7 +139,7 @@ mod tests {
         std::fs::write(&file_path, r#"{"test": true}"#).unwrap();
 
         let input = format!("file://{}", file_path.display());
-        let payload = resolve_payload(&input).unwrap();
+        let payload = resolve_param_value(&input).unwrap();
         assert_eq!(payload, br#"{"test": true}"#);
     }
 
@@ -163,19 +150,19 @@ mod tests {
         std::fs::write(&file_path, &[0x00, 0x01, 0x02]).unwrap();
 
         let input = format!("fileb://{}", file_path.display());
-        let payload = resolve_payload(&input).unwrap();
+        let payload = resolve_param_value(&input).unwrap();
         assert_eq!(payload, &[0x00, 0x01, 0x02]);
     }
 
     #[test]
     fn test_should_return_error_for_missing_file() {
-        let result = resolve_payload("file:///nonexistent/path/payload.json");
+        let result = resolve_param_value("file:///nonexistent/path/payload.json");
         assert!(result.is_err());
     }
 
     #[test]
     fn test_should_handle_empty_inline_payload() {
-        let payload = resolve_payload("").unwrap();
+        let payload = resolve_param_value("").unwrap();
         assert!(payload.is_empty());
     }
 }
