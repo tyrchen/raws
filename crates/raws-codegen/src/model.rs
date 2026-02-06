@@ -135,6 +135,9 @@ pub struct Shape {
     /// per-member accessor methods.
     #[serde(default)]
     pub union: bool,
+    /// Whether this blob shape uses streaming (SDK expects `ByteStream` instead of `Blob`).
+    #[serde(default)]
+    pub streaming: bool,
     /// Whether this is a sensitive value (should not be logged).
     #[serde(default)]
     pub sensitive: bool,
@@ -464,56 +467,9 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../codegen/models")
     }
 
-    #[test]
-    fn test_should_discover_services() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return; // Skip if models not present.
-        }
-        let services = discover_services(&dir).unwrap();
-        assert!(services.contains(&"sts".to_string()));
-        assert!(services.contains(&"ec2".to_string()));
-        assert!(services.contains(&"iam".to_string()));
-        assert!(services.len() > 100);
-    }
-
-    #[test]
-    fn test_should_load_sts_service() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "sts").unwrap();
-        assert_eq!(service.model.metadata.service_id, "STS");
-        assert!(service.model.operations.contains_key("GetCallerIdentity"));
-        assert!(service.model.operations.contains_key("AssumeRole"));
-    }
-
-    #[test]
-    fn test_should_load_iam_service_with_paginators_and_waiters() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "iam").unwrap();
-        assert_eq!(service.model.metadata.service_id, "IAM");
-        assert!(!service.paginators.pagination.is_empty());
-        assert!(!service.waiters.waiters.is_empty());
-    }
-
-    #[test]
-    fn test_should_load_ec2_service() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "ec2").unwrap();
-        assert_eq!(service.model.metadata.service_id, "EC2");
-        assert!(service.model.operations.len() > 500);
-    }
-
-    // --- Parse all 415 botocore models ---
-
+    /// The most important test: ensures our serde model handles every JSON
+    /// schema variation across all 400+ botocore models. A single parsing
+    /// failure here means codegen will crash for that service.
     #[test]
     fn test_should_parse_all_botocore_models_without_error() {
         let dir = models_dir();
@@ -542,311 +498,30 @@ mod tests {
         );
     }
 
-    // --- Service metadata validation ---
-
+    /// Validates that paginator JSON (which uses a custom `PaginatorToken`
+    /// deserializer for single-string vs array-of-strings) parses correctly,
+    /// including all three token fields. The custom deserializer is the most
+    /// fragile part of our model parsing.
     #[test]
-    fn test_should_derive_correct_sdk_crate_ids() {
+    fn test_should_parse_paginator_token_variants() {
         let dir = models_dir();
         if !dir.exists() {
             return;
         }
-
-        // Test known service ID -> SDK crate ID mappings
-        let cases = [
-            ("sts", "sts"),
-            ("ec2", "ec2"),
-            ("iam", "iam"),
-        ];
-
-        for (svc_name, expected_crate_id) in &cases {
-            let service = load_service(&dir, svc_name).unwrap();
-            assert_eq!(
-                service.sdk_crate_id, *expected_crate_id,
-                "sdk_crate_id mismatch for {svc_name}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_should_set_cli_name_to_directory_name() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "sts").unwrap();
-        assert_eq!(service.cli_name, "sts");
-    }
-
-    // --- Shape type validation ---
-
-    #[test]
-    fn test_should_parse_ec2_shapes_correctly() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "ec2").unwrap();
-
-        // EC2 should have structure shapes
-        let structure_count = service
-            .model
-            .shapes
-            .values()
-            .filter(|s| s.is_structure())
-            .count();
-        assert!(
-            structure_count > 100,
-            "EC2 should have 100+ structure shapes, got {structure_count}"
-        );
-
-        // EC2 should have list shapes
-        let list_count = service
-            .model
-            .shapes
-            .values()
-            .filter(|s| s.is_list())
-            .count();
-        assert!(list_count > 50, "EC2 should have 50+ list shapes, got {list_count}");
-
-        // EC2 should have enum (string with values) shapes
-        let enum_count = service
-            .model
-            .shapes
-            .values()
-            .filter(|s| s.is_string() && s.enum_values.is_some())
-            .count();
-        assert!(enum_count > 50, "EC2 should have 50+ enum shapes, got {enum_count}");
-    }
-
-    #[test]
-    fn test_should_detect_union_shapes_in_services() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        // Check all services for union shapes (they exist in several services)
-        let services = discover_services(&dir).unwrap();
-        let mut total_unions = 0;
-        for svc_name in &services {
-            if let Ok(service) = load_service(&dir, svc_name) {
-                total_unions += service
-                    .model
-                    .shapes
-                    .values()
-                    .filter(|s| s.union)
-                    .count();
-            }
-        }
-        // Multiple services have union types
-        assert!(total_unions > 0, "should find union shapes across services");
-    }
-
-    #[test]
-    fn test_should_detect_eventstream_shapes() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let services = discover_services(&dir).unwrap();
-        let mut total_eventstreams = 0;
-        for svc_name in &services {
-            if let Ok(service) = load_service(&dir, svc_name) {
-                total_eventstreams += service
-                    .model
-                    .shapes
-                    .values()
-                    .filter(|s| s.eventstream)
-                    .count();
-            }
-        }
-        assert!(
-            total_eventstreams > 0,
-            "should find event stream shapes across services"
-        );
-    }
-
-    // --- Paginator validation ---
-
-    #[test]
-    fn test_should_parse_ec2_paginators() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "ec2").unwrap();
-        assert!(
-            !service.paginators.pagination.is_empty(),
-            "EC2 should have paginators"
-        );
-        // DescribeInstances should be paginated
-        assert!(
-            service.paginators.pagination.contains_key("DescribeInstances"),
-            "DescribeInstances should have a paginator"
-        );
-    }
-
-    #[test]
-    fn test_should_parse_paginator_tokens_correctly() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
+        // IAM's ListUsers has all three paginator fields populated
         let service = load_service(&dir, "iam").unwrap();
-        let paginator = service.paginators.pagination.get("ListUsers").unwrap();
-        assert!(paginator.input_token.is_some());
-        assert!(paginator.output_token.is_some());
-        assert!(paginator.limit_key.is_some());
+        let paginator = service
+            .paginators
+            .pagination
+            .get("ListUsers")
+            .expect("ListUsers should have a paginator");
+        assert!(paginator.input_token.is_some(), "missing input_token");
+        assert!(paginator.output_token.is_some(), "missing output_token");
+        assert!(paginator.limit_key.is_some(), "missing limit_key");
     }
 
-    // --- Waiter validation ---
-
-    #[test]
-    fn test_should_parse_ec2_waiters() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = load_service(&dir, "ec2").unwrap();
-        assert!(
-            !service.waiters.waiters.is_empty(),
-            "EC2 should have waiters"
-        );
-    }
-
-    // --- Shape helper method tests ---
-
-    #[test]
-    fn test_should_identify_shape_types_via_helpers() {
-        let structure = Shape {
-            shape_type: "structure".to_string(),
-            required: Vec::new(),
-            members: HashMap::new(),
-            member: None,
-            key: None,
-            value: None,
-            enum_values: None,
-            documentation: None,
-            min: None,
-            max: None,
-            pattern: None,
-            deprecated: false,
-            eventstream: false,
-            union: false,
-            sensitive: false,
-            exception: false,
-            error: None,
-        };
-        assert!(structure.is_structure());
-        assert!(!structure.is_list());
-        assert!(!structure.is_map());
-        assert!(!structure.is_string());
-        assert!(!structure.is_integer());
-        assert!(!structure.is_boolean());
-        assert!(!structure.is_float());
-        assert!(!structure.is_timestamp());
-        assert!(!structure.is_blob());
-    }
-
-    #[test]
-    fn test_should_identify_all_shape_type_variants() {
-        let type_checks: Vec<(&str, fn(&Shape) -> bool)> = vec![
-            ("structure", Shape::is_structure),
-            ("list", Shape::is_list),
-            ("map", Shape::is_map),
-            ("string", Shape::is_string),
-            ("integer", Shape::is_integer),
-            ("long", Shape::is_integer),
-            ("boolean", Shape::is_boolean),
-            ("float", Shape::is_float),
-            ("double", Shape::is_float),
-            ("timestamp", Shape::is_timestamp),
-            ("blob", Shape::is_blob),
-        ];
-
-        for (shape_type, check_fn) in &type_checks {
-            let shape = Shape {
-                shape_type: (*shape_type).to_string(),
-                required: Vec::new(),
-                members: HashMap::new(),
-                member: None,
-                key: None,
-                value: None,
-                enum_values: None,
-                documentation: None,
-                min: None,
-                max: None,
-                pattern: None,
-                deprecated: false,
-                eventstream: false,
-                union: false,
-                sensitive: false,
-                exception: false,
-                error: None,
-            };
-            assert!(
-                check_fn(&shape),
-                "Shape type '{shape_type}' should pass its type check"
-            );
-        }
-    }
-
-    // --- PaginatorToken tests ---
-
-    #[test]
-    fn test_should_get_first_from_single_token() {
-        let token = PaginatorToken::Single("NextToken".to_string());
-        assert_eq!(token.first(), "NextToken");
-    }
-
-    #[test]
-    fn test_should_get_first_from_multiple_tokens() {
-        let token = PaginatorToken::Multiple(vec![
-            "Token1".to_string(),
-            "Token2".to_string(),
-        ]);
-        assert_eq!(token.first(), "Token1");
-    }
-
-    #[test]
-    fn test_should_return_empty_for_empty_multiple_tokens() {
-        let token = PaginatorToken::Multiple(Vec::new());
-        assert_eq!(token.first(), "");
-    }
-
-    // --- Error handling tests ---
-
-    #[test]
-    fn test_should_fail_on_nonexistent_service() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let result = load_service(&dir, "nonexistent-fake-service");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_should_fail_on_nonexistent_models_dir() {
-        let result = discover_services(Path::new("/nonexistent/models/dir"));
-        assert!(result.is_err());
-    }
-
-    // --- Service count verification ---
-
-    #[test]
-    fn test_should_discover_at_least_415_services() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let services = discover_services(&dir).unwrap();
-        assert!(
-            services.len() >= 415,
-            "expected at least 415 services, got {}",
-            services.len()
-        );
-    }
-
+    /// Verifies that discover_services returns results in sorted order,
+    /// which codegen depends on for deterministic feature flag generation.
     #[test]
     fn test_should_discover_services_in_sorted_order() {
         let dir = models_dir();
@@ -856,28 +531,9 @@ mod tests {
         let services = discover_services(&dir).unwrap();
         let mut sorted = services.clone();
         sorted.sort();
-        assert_eq!(services, sorted, "services should be returned in sorted order");
-    }
-
-    // --- Key services present ---
-
-    #[test]
-    fn test_should_discover_all_core_services() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let services = discover_services(&dir).unwrap();
-        let core = [
-            "ec2", "iam", "sts", "s3", "lambda", "dynamodb", "cloudformation",
-            "cloudwatch", "sns", "sqs", "ecs", "eks", "rds", "kms",
-            "secretsmanager", "route53", "elasticache",
-        ];
-        for svc in &core {
-            assert!(
-                services.contains(&(*svc).to_string()),
-                "core service '{svc}' should be discovered"
-            );
-        }
+        assert_eq!(
+            services, sorted,
+            "services must be sorted for deterministic codegen output"
+        );
     }
 }

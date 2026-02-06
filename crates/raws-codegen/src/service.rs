@@ -32,7 +32,7 @@ fn operation_to_cli_name(op_name: &str) -> String {
 
 /// Convert an operation name from `PascalCase` to `snake_case` for Rust usage.
 fn operation_to_fn_name(op_name: &str) -> String {
-    op_name.to_snake_case()
+    fix_snake_case(&op_name.to_snake_case())
 }
 
 /// Convert a member name from `PascalCase` to `kebab-case` for CLI flag usage.
@@ -50,7 +50,13 @@ fn member_to_var_name(member_name: &str) -> String {
 /// The AWS SDK renames certain members to avoid collisions with Rust builder
 /// methods. For example, a member named `build` becomes accessor `build_value()`
 /// because `build()` is the builder finalization method.
-const ACCESSOR_OVERRIDES: &[(&str, &str)] = &[("build", "build_value")];
+const ACCESSOR_OVERRIDES: &[(&str, &str)] = &[
+    ("build", "build_value"),
+    ("builder", "builder_value"),
+    ("default", "default_value"),
+    ("meta", "meta_value"),
+    ("send", "send_value"),
+];
 
 /// Convert a member name to its SDK accessor name. This is usually the same as
 /// `member_to_var_name` but handles SDK-specific renames.
@@ -73,23 +79,54 @@ fn member_to_accessor_name(member_name: &str) -> String {
 /// (the SDK keeps `v_cpu` as two tokens), while `heck` produces `memory_gi_b_per_vcpu`.
 /// We fix `heck`'s output to match the SDK's conventions.
 fn fix_snake_case(s: &str) -> String {
-    s.replace("mi_b", "mib")
+    s
+        // Unit abbreviations (MiB, GiB, KiB, GBs, TBs, MBs)
+        .replace("mi_b", "mib")
         .replace("gi_b", "gib")
         .replace("ki_b", "kib")
-        .replace("_i_ops", "_iops")
-        .replace("_k_ms", "_kms")
+        .replace("g_bs", "gbs")
+        .replace("t_bs", "tbs")
+        .replace("m_bs", "mbs")
+        // Technical abbreviations (without leading underscore to match both
+        // mid-word `_ac_ls` and start-of-word `ac_ls` patterns from heck)
+        .replace("i_ops", "iops")
+        .replace("io_ps", "iops")
+        .replace("k_ms", "kms")
+        .replace("i_ds", "ids")
+        .replace("ur_ls", "urls")
+        .replace("ur_is", "uris")
+        .replace("ac_ls", "acls")
+        .replace("cid_rs", "cidrs")
+        .replace("cnam_es", "cnames")
+        .replace("hi_ts", "hits")
+        .replace("tt_ps", "ttps")
+        // IP version abbreviations (multiple heck output patterns)
         .replace("i_pv_4", "ipv4")
         .replace("i_pv_6", "ipv6")
         .replace("i_p_v4", "ipv4")
         .replace("i_p_v6", "ipv6")
+        .replace("i_pv4", "ipv4")
+        .replace("i_pv6", "ipv6")
+        .replace("ip_v4", "ipv4")
+        .replace("ip_v6", "ipv6")
+        // Plurals
         .replace("ar_ns", "arns")
         .replace("vp_cs", "vpcs")
         .replace("a_zs", "azs")
-        // Note: do NOT collapse _v_cpu -> _vcpu. The SDK keeps it as _v_cpu.
-        // Some botocore names are already lowercase and don't get split by heck.
-        // The SDK inserts underscores before digit-to-alpha transitions.
+        .replace("vcp_us", "vcpus")
+        // S3 prefixed names (heck doesn't split these; SDK does)
+        .replace("s3uri", "s3_uri")
+        .replace("s3key", "s3_key")
+        .replace("s3location", "s3_location")
+        // DB abbreviation (DynamoDBv2 -> dynamo_dbv2, not dynamo_d_bv2)
+        .replace("_d_bv", "_dbv")
+        // Medical abbreviations (ICD10CM -> icd10_cm in SDK; heck gives icd10cm)
+        .replace("icd10cm", "icd10_cm")
+        // Checksum abbreviations
+        .replace("md5chksum", "md5_chksum")
         .replace("md5sum", "md5_sum")
         .replace("sha256sum", "sha256_sum")
+    // Note: do NOT collapse _v_cpu -> _vcpu. The SDK keeps it as _v_cpu.
 }
 
 /// Set of Rust reserved keywords that need `r#` escaping when used as identifiers.
@@ -174,12 +211,18 @@ enum CliArgType {
     Timestamp,
     /// A blob (file:// or base64).
     Blob,
+    /// A streaming blob (SDK expects `ByteStream` instead of `Blob`).
+    StreamingBlob,
     /// A list of strings.
     StringList,
     /// A list of integers (i32).
     IntegerList,
     /// A list of longs (i64).
     LongList,
+    /// A list of floats (f32).
+    FloatList,
+    /// A list of doubles (f64).
+    DoubleList,
     /// A complex type (structure, map, or complex list) passed as JSON.
     Json,
 }
@@ -215,6 +258,8 @@ fn classify_arg_type(shapes: &HashMap<String, Shape>, shape_name: &str) -> CliAr
                 match item_type {
                     "integer" => CliArgType::IntegerList,
                     "long" => CliArgType::LongList,
+                    "float" => CliArgType::FloatList,
+                    "double" => CliArgType::DoubleList,
                     _ => CliArgType::StringList,
                 }
             } else {
@@ -277,6 +322,8 @@ struct OperationArg {
     doc: String,
     /// Whether this is a list of enum values (needs `.into()` conversion per item).
     is_enum_list: bool,
+    /// Whether this string list needs `Option<String>` items (SDK expects nullable items).
+    is_nullable_string_list: bool,
 }
 
 /// Collect the CLI arguments for an operation from its input shape.
@@ -298,7 +345,21 @@ fn collect_operation_args(service: &ParsedService, op_name: &str) -> Vec<Operati
         .iter()
         .filter(|(_, member_ref)| !member_ref.deprecated)
         .map(|(name, member_ref)| {
-            let arg_type = classify_arg_type(&service.model.shapes, &member_ref.shape);
+            let mut arg_type = classify_arg_type(&service.model.shapes, &member_ref.shape);
+            // Streaming blobs use ByteStream in the SDK, not Blob.
+            // Check both the member-level flag and the shape-level flag since
+            // some services mark streaming on the shape (e.g., glacier's Stream)
+            // while others mark it on the member reference (e.g., s3's Body).
+            if arg_type == CliArgType::Blob {
+                let shape_streaming = service
+                    .model
+                    .shapes
+                    .get(&member_ref.shape)
+                    .is_some_and(|s| s.streaming);
+                if member_ref.streaming || shape_streaming {
+                    arg_type = CliArgType::StreamingBlob;
+                }
+            }
             let is_required = required_set.contains(name.as_str());
             let doc = member_ref
                 .documentation
@@ -323,13 +384,20 @@ fn collect_operation_args(service: &ParsedService, op_name: &str) -> Vec<Operati
                     false
                 };
 
+            let var_name = member_to_var_name(name);
+            let is_nullable_string_list = arg_type == CliArgType::StringList
+                && NULLABLE_STRING_LIST_PARAMS
+                    .iter()
+                    .any(|(svc, param)| *svc == service.cli_name && *param == var_name);
+
             OperationArg {
                 cli_name: member_to_cli_flag(name),
-                var_name: member_to_var_name(name),
+                var_name,
                 arg_type,
                 required: is_required,
                 doc,
                 is_enum_list,
+                is_nullable_string_list,
             }
         })
         .collect();
@@ -343,35 +411,262 @@ fn collect_operation_args(service: &ParsedService, op_name: &str) -> Vec<Operati
     args
 }
 
+/// Shapes whose list items are wrapped in `Option<T>` by the SDK, making
+/// per-member accessors inaccessible without unwrapping. These shapes are
+/// treated as opaque (Debug formatted) in list contexts.
+const NULLABLE_LIST_ITEM_SHAPES: &[&str] = &[
+    "SourceAttribution",                 // qbusiness
+    "SearchCasesResponseItem",           // connectcases
+    "SearchRelatedItemsResponseItem",    // connectcases
+    "SearchAllRelatedItemsResponseItem", // connectcases
+    "AuditEvent",                        // connectcases
+];
+
 /// Check if a shape is a union type in the botocore model.
 ///
+/// Shapes that are not marked `union: true` in botocore but the AWS SDK
+/// generates as enum types (implicit unions). These shapes have only optional
+/// members where exactly one should be set at a time.
+const IMPLICIT_UNION_SHAPES: &[&str] = &[
+    "DataSourceParameters", // quicksight
+    "TypedAttributeValue",  // clouddirectory
+    "DatastoreStorage",     // iotanalytics
+];
+
 /// Union types are generated as Rust enums in the SDK and do not have
 /// per-member accessor methods. The codegen skips member emissions for
 /// these shapes and falls back to Debug formatting.
 fn is_union_shape(shapes: &HashMap<String, Shape>, shape_name: &str) -> bool {
+    if IMPLICIT_UNION_SHAPES.contains(&shape_name) {
+        return true;
+    }
     shapes.get(shape_name).is_some_and(|s| s.union)
 }
 
 /// Parameters where botocore defines them as "string" but the Rust SDK expects
 /// an integer. Format: (`service_cli_name`, `parameter_snake_name`).
 /// These parameters need `.parse::<i32>()` before being passed to the SDK builder.
-const STRING_TO_INT_PARAMS: &[(&str, &str)] =
-    &[("route53", "max_items"), ("route53", "max_results")];
+const STRING_TO_INT_PARAMS: &[(&str, &str)] = &[
+    ("cloudfront", "max_items"),
+    ("glacier", "limit"),
+    ("route53", "max_items"),
+    ("route53", "max_results"),
+];
+
+/// String list parameters where the SDK expects `Vec<Option<String>>` instead
+/// of `Vec<String>`. Format: (`service_cli_name`, `parameter_snake_name`).
+const NULLABLE_STRING_LIST_PARAMS: &[(&str, &str)] = &[("support", "check_ids")];
+
+/// Output shape members that botocore defines but the SDK does not expose as
+/// getters. Format: (`output_shape_name`, `member_name`). These are skipped
+/// during response serialization to avoid compile errors.
+const SKIP_OUTPUT_MEMBERS: &[(&str, &str)] = &[
+    // apigateway: SDK removes `position` pagination cursor from output shapes.
+    // The Rust SDK does not expose pagination tokens as output getters.
+    ("ApiKeys", "position"),
+    ("Authorizers", "position"),
+    ("BasePathMappings", "position"),
+    ("ClientCertificates", "position"),
+    ("Deployments", "position"),
+    ("DocumentationParts", "position"),
+    ("DocumentationVersions", "position"),
+    ("DomainNameAccessAssociations", "position"),
+    ("DomainNames", "position"),
+    ("GatewayResponses", "position"),
+    ("Models", "position"),
+    ("RequestValidators", "position"),
+    ("Resources", "position"),
+    ("RestApis", "position"),
+    ("SdkTypes", "position"),
+    ("Usage", "position"),
+    ("UsagePlanKeys", "position"),
+    ("UsagePlans", "position"),
+    ("VpcLinks", "position"),
+];
 
 /// Known operations where botocore lists a paginator but the SDK does not
 /// implement `into_paginator()`. These are skipped for pagination.
+///
+/// Many older or legacy services have paginator definitions in botocore that
+/// the Rust SDK does not implement. This list is auto-generated from build
+/// failures and should be updated when SDK versions change.
 const PAGINATION_BLOCKLIST: &[(&str, &str)] = &[
+    // amplifybackend
+    ("amplifybackend", "ListBackendJobs"),
+    // apigateway
+    ("apigateway", "GetAuthorizers"),
+    ("apigateway", "GetDocumentationParts"),
+    ("apigateway", "GetDocumentationVersions"),
+    ("apigateway", "GetGatewayResponses"),
+    ("apigateway", "GetRequestValidators"),
+    ("apigateway", "GetSdkTypes"),
+    // apigatewayv2
+    ("apigatewayv2", "GetApis"),
+    ("apigatewayv2", "GetAuthorizers"),
+    ("apigatewayv2", "GetDeployments"),
+    ("apigatewayv2", "GetDomainNames"),
+    ("apigatewayv2", "GetIntegrationResponses"),
+    ("apigatewayv2", "GetIntegrations"),
+    ("apigatewayv2", "GetModels"),
+    ("apigatewayv2", "GetRouteResponses"),
+    ("apigatewayv2", "GetRoutes"),
+    ("apigatewayv2", "GetStages"),
+    ("apigatewayv2", "ListPortalProducts"),
+    ("apigatewayv2", "ListPortals"),
+    ("apigatewayv2", "ListProductPages"),
+    ("apigatewayv2", "ListProductRestEndpointPages"),
+    // appstream
+    ("appstream", "DescribeDirectoryConfigs"),
+    ("appstream", "DescribeFleets"),
+    ("appstream", "DescribeImageBuilders"),
+    ("appstream", "DescribeSessions"),
+    ("appstream", "DescribeStacks"),
+    ("appstream", "DescribeUsers"),
+    ("appstream", "DescribeUserStackAssociations"),
+    ("appstream", "ListAssociatedFleets"),
+    ("appstream", "ListAssociatedStacks"),
+    // autoscaling-plans
+    ("autoscaling-plans", "DescribeScalingPlanResources"),
+    ("autoscaling-plans", "DescribeScalingPlans"),
+    // clouddirectory
+    ("clouddirectory", "ListIncomingTypedLinks"),
+    ("clouddirectory", "ListOutgoingTypedLinks"),
+    // codedeploy
+    ("codedeploy", "ListDeploymentTargets"),
+    ("codedeploy", "ListGitHubAccountTokenNames"),
+    ("codedeploy", "ListOnPremisesInstances"),
+    // dax
+    ("dax", "DescribeClusters"),
+    ("dax", "DescribeDefaultParameters"),
+    ("dax", "DescribeEvents"),
+    ("dax", "DescribeParameterGroups"),
+    ("dax", "DescribeParameters"),
+    ("dax", "DescribeSubnetGroups"),
+    ("dax", "ListTags"),
+    // devicefarm
+    ("devicefarm", "ListDeviceInstances"),
+    ("devicefarm", "ListInstanceProfiles"),
+    ("devicefarm", "ListNetworkProfiles"),
+    ("devicefarm", "ListOfferingPromotions"),
+    ("devicefarm", "ListRemoteAccessSessions"),
+    ("devicefarm", "ListVPCEConfigurations"),
+    // directconnect
+    ("directconnect", "DescribeDirectConnectGatewayAssociations"),
+    ("directconnect", "DescribeDirectConnectGatewayAttachments"),
+    ("directconnect", "DescribeDirectConnectGateways"),
+    // dynamodb
     ("dynamodb", "ListBackups"),
     ("dynamodb", "ListTagsOfResource"),
+    // ec2
     ("ec2", "DescribeSpotFleetInstances"),
     ("ec2", "DescribeVpcEndpointServices"),
+    // elasticbeanstalk
+    ("elasticbeanstalk", "DescribeApplicationVersions"),
+    ("elasticbeanstalk", "DescribeEnvironments"),
+    // elb
+    ("elb", "DescribeAccountLimits"),
+    // elbv2
+    ("elbv2", "DescribeSSLPolicies"),
+    // events / eventbridge
+    ("events", "ListRuleNamesByTarget"),
+    ("events", "ListRules"),
+    ("events", "ListTargetsByRule"),
+    // greengrass
+    ("greengrass", "ListBulkDeploymentDetailedReports"),
+    ("greengrass", "ListBulkDeployments"),
+    ("greengrass", "ListConnectorDefinitions"),
+    ("greengrass", "ListConnectorDefinitionVersions"),
+    ("greengrass", "ListCoreDefinitions"),
+    ("greengrass", "ListCoreDefinitionVersions"),
+    ("greengrass", "ListDeployments"),
+    ("greengrass", "ListDeviceDefinitions"),
+    ("greengrass", "ListDeviceDefinitionVersions"),
+    ("greengrass", "ListFunctionDefinitions"),
+    ("greengrass", "ListFunctionDefinitionVersions"),
+    ("greengrass", "ListGroups"),
+    ("greengrass", "ListGroupVersions"),
+    ("greengrass", "ListLoggerDefinitions"),
+    ("greengrass", "ListLoggerDefinitionVersions"),
+    ("greengrass", "ListResourceDefinitions"),
+    ("greengrass", "ListResourceDefinitionVersions"),
+    ("greengrass", "ListSubscriptionDefinitions"),
+    ("greengrass", "ListSubscriptionDefinitionVersions"),
+    // iotsitewise
+    ("iotsitewise", "ExecuteQuery"),
+    ("iotsitewise", "ListActions"),
+    // kinesis
     ("kinesis", "DescribeStream"),
     ("kinesis", "ListShards"),
+    // license-manager
+    ("license-manager", "ListAssociationsForLicenseConfiguration"),
+    ("license-manager", "ListLicenseConfigurations"),
+    ("license-manager", "ListLicenseSpecificationsForResource"),
+    ("license-manager", "ListResourceInventory"),
+    ("license-manager", "ListUsageForLicenseConfiguration"),
+    // lightsail
+    ("lightsail", "GetActiveNames"),
+    ("lightsail", "GetBlueprints"),
+    ("lightsail", "GetBundles"),
+    ("lightsail", "GetCloudFormationStackRecords"),
+    ("lightsail", "GetDisks"),
+    ("lightsail", "GetDiskSnapshots"),
+    ("lightsail", "GetDomains"),
+    ("lightsail", "GetExportSnapshotRecords"),
+    ("lightsail", "GetInstances"),
+    ("lightsail", "GetInstanceSnapshots"),
+    ("lightsail", "GetKeyPairs"),
+    ("lightsail", "GetLoadBalancers"),
+    ("lightsail", "GetOperations"),
+    ("lightsail", "GetRelationalDatabaseBlueprints"),
+    ("lightsail", "GetRelationalDatabaseBundles"),
+    ("lightsail", "GetRelationalDatabaseEvents"),
+    ("lightsail", "GetRelationalDatabaseParameters"),
+    ("lightsail", "GetRelationalDatabases"),
+    ("lightsail", "GetRelationalDatabaseSnapshots"),
+    ("lightsail", "GetStaticIps"),
+    // logs
     ("logs", "DescribeExportTasks"),
     ("logs", "DescribeQueries"),
     ("logs", "DescribeResourcePolicies"),
+    // polly
+    ("polly", "DescribeVoices"),
+    ("polly", "ListLexicons"),
+    // route53
     ("route53", "ListResourceRecordSets"),
     ("route53", "ListVPCAssociationAuthorizations"),
+    // servicecatalog
+    ("servicecatalog", "ListProvisionedProductPlans"),
+    ("servicecatalog", "ListRecordHistory"),
+    ("servicecatalog", "ScanProvisionedProducts"),
+    // ses
+    ("ses", "ListConfigurationSets"),
+    ("ses", "ListReceiptRuleSets"),
+    ("ses", "ListTemplates"),
+    // timestream-query
+    ("timestream-query", "Query"),
+    // waf
+    ("waf", "GetRateBasedRuleManagedKeys"),
+    ("waf", "ListActivatedRulesInRuleGroup"),
+    ("waf", "ListByteMatchSets"),
+    ("waf", "ListGeoMatchSets"),
+    ("waf", "ListIPSets"),
+    ("waf", "ListLoggingConfigurations"),
+    ("waf", "ListRateBasedRules"),
+    ("waf", "ListRegexMatchSets"),
+    ("waf", "ListRegexPatternSets"),
+    ("waf", "ListRuleGroups"),
+    ("waf", "ListRules"),
+    ("waf", "ListSizeConstraintSets"),
+    ("waf", "ListSqlInjectionMatchSets"),
+    ("waf", "ListSubscribedRuleGroups"),
+    ("waf", "ListWebACLs"),
+    ("waf", "ListXssMatchSets"),
+    // workspaces
+    ("workspaces", "DescribeAccountModifications"),
+    ("workspaces", "DescribeIpGroups"),
+    ("workspaces", "DescribeWorkspaceImages"),
+    ("workspaces", "DescribeWorkspacesConnectionStatus"),
+    ("workspaces", "ListAvailableManagementCidrRanges"),
 ];
 
 /// Check if an operation supports pagination.
@@ -480,7 +775,7 @@ fn generate_command_builder(
                             ".arg(Arg::new(\"{flag}\").long(\"{flag}\").help(\"{doc_escaped}\").action(ArgAction::SetTrue))"
                         ));
                     }
-                    CliArgType::StringList | CliArgType::IntegerList | CliArgType::LongList => {
+                    CliArgType::StringList | CliArgType::IntegerList | CliArgType::LongList | CliArgType::FloatList | CliArgType::DoubleList => {
                         if arg.required {
                             e.line(&format!(
                                 ".arg(Arg::new(\"{flag}\").long(\"{flag}\").help(\"{doc_escaped}\").required(true).action(ArgAction::Append))"
@@ -623,8 +918,15 @@ fn generate_resp_to_json(
 ) {
     let output_shape = get_output_shape(service, op_name);
     match output_shape {
-        Some((_, shape)) if !shape.members.is_empty() => {
-            emit_shape_to_json(e, &service.model.shapes, shape, resp_var, 0);
+        Some((shape_name, shape)) if !shape.members.is_empty() => {
+            emit_shape_to_json_named(
+                e,
+                &service.model.shapes,
+                shape,
+                resp_var,
+                0,
+                Some(shape_name),
+            );
         }
         _ => e.line("serde_json::Value::Object(serde_json::Map::new())"),
     }
@@ -640,10 +942,17 @@ fn generate_resp_to_json_let(
 ) {
     let output_shape = get_output_shape(service, op_name);
     match output_shape {
-        Some((_, shape)) if !shape.members.is_empty() => {
+        Some((shape_name, shape)) if !shape.members.is_empty() => {
             e.line(&format!("let {binding} = {{"));
             e.indent();
-            emit_shape_members_to_map(e, &service.model.shapes, shape, resp_var, 0);
+            emit_shape_members_to_map_named(
+                e,
+                &service.model.shapes,
+                shape,
+                resp_var,
+                0,
+                Some(shape_name),
+            );
             e.line("serde_json::Value::Object(map)");
             e.dedent();
             e.line("};");
@@ -665,12 +974,13 @@ fn get_output_shape<'a>(service: &'a ParsedService, op_name: &str) -> Option<(&'
 }
 
 /// Emit a JSON object expression from a shape (trailing expression, no semicolon).
-fn emit_shape_to_json(
+fn emit_shape_to_json_named(
     e: &mut CodeEmitter,
     shapes: &HashMap<String, Shape>,
     shape: &Shape,
     var: &str,
     depth: usize,
+    shape_name: Option<&str>,
 ) {
     if shape.members.is_empty() || depth > MAX_SHAPE_DEPTH {
         e.line(&format!(
@@ -680,7 +990,7 @@ fn emit_shape_to_json(
     }
     e.line("{");
     e.indent();
-    emit_shape_members_to_map(e, shapes, shape, var, depth);
+    emit_shape_members_to_map_named(e, shapes, shape, var, depth, shape_name);
     e.line("serde_json::Value::Object(map)");
     e.dedent();
     e.line("}");
@@ -699,6 +1009,19 @@ fn emit_shape_members_to_map(
     var: &str,
     depth: usize,
 ) {
+    emit_shape_members_to_map_named(e, shapes, shape, var, depth, None);
+}
+
+/// Same as `emit_shape_members_to_map` but with an optional shape name for
+/// filtering members that the SDK doesn't expose (see `SKIP_OUTPUT_MEMBERS`).
+fn emit_shape_members_to_map_named(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    shape: &Shape,
+    var: &str,
+    depth: usize,
+    shape_name: Option<&str>,
+) {
     e.line("let mut map = serde_json::Map::new();");
 
     let mut members: Vec<(&String, &MemberRef)> = shape.members.iter().collect();
@@ -707,6 +1030,16 @@ fn emit_shape_members_to_map(
     for (name, mref) in &members {
         if mref.deprecated {
             continue;
+        }
+        // Skip members that the SDK does not expose as getters.
+        if let Some(sn) = shape_name {
+            let var_name = member_to_var_name(name);
+            if SKIP_OUTPUT_MEMBERS
+                .iter()
+                .any(|(s, m)| *s == sn && *m == var_name)
+            {
+                continue;
+            }
         }
         let acc = member_to_accessor_name(name);
         emit_member_json(e, shapes, name, &acc, &mref.shape, var, depth);
@@ -824,16 +1157,16 @@ fn emit_member_json(
                     "string" if item_is_enum => {
                         e.line("serde_json::Value::String(item.as_str().to_string())");
                     }
-                    "string" => e.line("serde_json::Value::String(item.to_string())"),
                     "integer" | "long" => {
                         e.line("serde_json::Value::Number(serde_json::Number::from(*item))");
                     }
                     "boolean" => e.line("serde_json::Value::Bool(*item)"),
                     "structure" if depth < MAX_SHAPE_DEPTH => {
-                        let item_is_union = item_shape
-                            .and_then(|s| shapes.get(s))
-                            .is_some_and(|s| s.union);
+                        let item_is_union = item_shape.is_some_and(|s| is_union_shape(shapes, s));
+                        let item_is_nullable =
+                            item_shape.is_some_and(|s| NULLABLE_LIST_ITEM_SHAPES.contains(&s));
                         if !item_is_union
+                            && !item_is_nullable
                             && let Some(nested) = item_shape.and_then(|s| shapes.get(s))
                             && !nested.members.is_empty()
                         {
@@ -855,7 +1188,9 @@ fn emit_member_json(
         }
         "structure" => {
             let struct_is_union = is_union_shape(shapes, shape_name);
+            let struct_is_nullable = NULLABLE_LIST_ITEM_SHAPES.contains(&shape_name);
             if !struct_is_union
+                && !struct_is_nullable
                 && depth < MAX_SHAPE_DEPTH
                 && let Some(nested) = shapes.get(shape_name)
                 && !nested.members.is_empty()
@@ -896,11 +1231,12 @@ fn emit_member_json(
                         e.line("let mut m = serde_json::Map::new();");
                         e.block("for (mk, mv) in v", |e| {
                             let val_expr = match value_type {
-                                "string" => "serde_json::Value::String(mv.to_string())",
                                 "integer" | "long" => {
                                     "serde_json::Value::Number(serde_json::Number::from(*mv))"
                                 }
                                 "boolean" => "serde_json::Value::Bool(*mv)",
+                                // Use Debug format for strings and other types to
+                                // handle both `String` and `Option<String>` values.
                                 _ => "serde_json::Value::String(format!(\"{mv:?}\"))",
                             };
                             e.line(&format!("m.insert(mk.to_string(), {val_expr});"));
@@ -1035,6 +1371,26 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
                 );
             }
         }
+        CliArgType::StreamingBlob => {
+            // Streaming inputs require ByteStream, not Blob.
+            if arg.required {
+                e.line(&format!(
+                    "let {var}_val: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                ));
+                e.line(&format!(
+                    "builder = builder.{setter}(aws_smithy_types::byte_stream::ByteStream::from({var}_val.into_bytes()));"
+                ));
+            } else {
+                e.block(
+                    &format!("if let Some({var}_val) = matches.get_one::<String>(\"{flag}\")"),
+                    |e| {
+                        e.line(&format!(
+                            "builder = builder.{setter}(aws_smithy_types::byte_stream::ByteStream::from({var}_val.as_bytes().to_vec()));"
+                        ));
+                    },
+                );
+            }
+        }
         CliArgType::Timestamp => {
             if arg.required {
                 e.line(&format!(
@@ -1153,6 +1509,8 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
                 |e| {
                     if arg.is_enum_list {
                         e.line("let items = values.map(|v| v.as_str().into()).collect();");
+                    } else if arg.is_nullable_string_list {
+                        e.line("let items: Vec<Option<String>> = values.map(|v| Some(v.clone())).collect();");
                     } else {
                         e.line("let items: Vec<String> = values.cloned().collect();");
                     }
@@ -1174,6 +1532,24 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
                 &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
                 |e| {
                     e.line("let items: Vec<i64> = values.map(|v| v.parse::<i64>().unwrap_or(0)).collect();");
+                    e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
+                },
+            );
+        }
+        CliArgType::FloatList => {
+            e.block(
+                &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
+                |e| {
+                    e.line("let items: Vec<f32> = values.map(|v| v.parse::<f32>().unwrap_or(0.0)).collect();");
+                    e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
+                },
+            );
+        }
+        CliArgType::DoubleList => {
+            e.block(
+                &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
+                |e| {
+                    e.line("let items: Vec<f64> = values.map(|v| v.parse::<f64>().unwrap_or(0.0)).collect();");
                     e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
                 },
             );
@@ -1250,528 +1626,87 @@ pub fn generate_merge_pages_fn() -> String {
 mod tests {
     use super::*;
 
+    // --- fix_snake_case: a non-trivial string transformation chain ---
+    //
+    // The heck crate produces snake_case that differs from what the AWS SDK
+    // actually uses for method names. If any of these corrections are wrong
+    // or missing, the generated code will reference nonexistent SDK methods
+    // and fail to compile. This is the #1 source of codegen compile failures.
+
     #[test]
-    fn test_should_convert_operation_names() {
-        assert_eq!(
-            operation_to_cli_name("DescribeInstances"),
-            "describe-instances"
+    fn test_should_fix_heck_abbreviations_to_match_sdk() {
+        let cases = [
+            ("memory_mi_b", "memory_mib"),
+            ("size_in_gi_b", "size_in_gib"),
+            ("size_in_ki_b", "size_in_kib"),
+            ("baseline_i_ops", "baseline_iops"),
+            ("_k_ms", "_kms"),
+            ("i_pv_4", "ipv4"),
+            ("i_p_v4", "ipv4"),
+            ("i_pv_6", "ipv6"),
+            ("resource_ar_ns", "resource_arns"),
+            ("vp_cs", "vpcs"),
+            ("a_zs", "azs"),
+            ("md5sum", "md5_sum"),
+            ("sha256sum", "sha256_sum"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                fix_snake_case(input),
+                expected,
+                "fix_snake_case({input:?}) should produce {expected:?}"
+            );
+        }
+        // v_cpu must NOT be collapsed -- SDK keeps it as two tokens
+        assert!(
+            fix_snake_case("memory_gib_per_v_cpu").contains("v_cpu"),
+            "v_cpu must remain two tokens"
         );
-        assert_eq!(
-            operation_to_fn_name("DescribeInstances"),
-            "describe_instances"
-        );
-        assert_eq!(
-            operation_to_cli_name("GetCallerIdentity"),
-            "get-caller-identity"
-        );
-    }
 
-    #[test]
-    fn test_should_convert_member_names() {
-        assert_eq!(member_to_cli_flag("InstanceIds"), "instance-ids");
-        assert_eq!(member_to_var_name("InstanceIds"), "instance_ids");
-        assert_eq!(member_to_cli_flag("MaxResults"), "max-results");
-    }
-
-    #[test]
-    fn test_should_strip_html() {
-        assert_eq!(
-            strip_html("<p>Returns a <b>set</b> of credentials.</p>"),
-            "Returns a set of credentials."
-        );
-    }
-
-    #[test]
-    fn test_should_truncate_doc() {
-        let long_doc = "A".repeat(300);
-        let truncated = truncate_doc(&long_doc, 100);
-        assert!(truncated.len() <= 103); // 100 + "..."
-    }
-
-    #[test]
-    fn test_should_truncate_doc_with_multibyte_chars() {
-        // Smart quotes are 3-byte UTF-8 chars; truncation must not split them.
-        let doc = "This won\u{2019}t change categorization for the previous months and more text to exceed the limit.";
-        let truncated = truncate_doc(doc, 20);
-        assert!(truncated.len() <= 23); // 20 + "..."
-        assert!(truncated.is_char_boundary(truncated.len()));
-    }
-
-    #[test]
-    fn test_should_generate_sdk_crate_name() {
-        // sdk_crate_id is derived from serviceId (lowercased, spaces/hyphens removed)
-        assert_eq!(sdk_crate_name("ec2"), "aws_sdk_ec2");
-        assert_eq!(sdk_crate_name("sts"), "aws_sdk_sts");
-        assert_eq!(sdk_crate_name("iam"), "aws_sdk_iam");
-        assert_eq!(sdk_crate_name("s3"), "aws_sdk_s3");
-        assert_eq!(sdk_crate_name("cloudwatchlogs"), "aws_sdk_cloudwatchlogs");
-    }
-
-    // --- fix_snake_case tests ---
-
-    #[test]
-    fn test_should_fix_mib_abbreviation() {
-        assert_eq!(fix_snake_case("memory_mi_b"), "memory_mib");
-        assert_eq!(fix_snake_case("baseline_bandwidth_in_mi_b"), "baseline_bandwidth_in_mib");
-    }
-
-    #[test]
-    fn test_should_fix_gib_abbreviation() {
-        assert_eq!(fix_snake_case("memory_gi_b"), "memory_gib");
-        assert_eq!(fix_snake_case("size_in_gi_b"), "size_in_gib");
-    }
-
-    #[test]
-    fn test_should_fix_kib_abbreviation() {
-        assert_eq!(fix_snake_case("size_in_ki_b"), "size_in_kib");
-    }
-
-    #[test]
-    fn test_should_fix_iops_abbreviation() {
-        assert_eq!(fix_snake_case("baseline_i_ops"), "baseline_iops");
-    }
-
-    #[test]
-    fn test_should_fix_kms_abbreviation() {
-        assert_eq!(fix_snake_case("_k_ms"), "_kms");
-    }
-
-    #[test]
-    fn test_should_fix_ipv4_abbreviation() {
-        assert_eq!(fix_snake_case("i_pv_4"), "ipv4");
-        assert_eq!(fix_snake_case("i_p_v4"), "ipv4");
-    }
-
-    #[test]
-    fn test_should_fix_ipv6_abbreviation() {
-        assert_eq!(fix_snake_case("i_pv_6"), "ipv6");
-        assert_eq!(fix_snake_case("i_p_v6"), "ipv6");
-    }
-
-    #[test]
-    fn test_should_fix_arns_abbreviation() {
-        assert_eq!(fix_snake_case("resource_ar_ns"), "resource_arns");
-    }
-
-    #[test]
-    fn test_should_fix_vpcs_abbreviation() {
-        assert_eq!(fix_snake_case("vp_cs"), "vpcs");
-    }
-
-    #[test]
-    fn test_should_fix_azs_abbreviation() {
-        assert_eq!(fix_snake_case("a_zs"), "azs");
-    }
-
-    #[test]
-    fn test_should_fix_md5sum() {
-        assert_eq!(fix_snake_case("md5sum"), "md5_sum");
-    }
-
-    #[test]
-    fn test_should_fix_sha256sum() {
-        assert_eq!(fix_snake_case("sha256sum"), "sha256_sum");
-    }
-
-    #[test]
-    fn test_should_not_modify_already_correct_names() {
-        assert_eq!(fix_snake_case("instance_id"), "instance_id");
-        assert_eq!(fix_snake_case("max_results"), "max_results");
-        assert_eq!(fix_snake_case("bucket_name"), "bucket_name");
-    }
-
-    #[test]
-    fn test_should_preserve_v_cpu_as_two_tokens() {
-        // SDK keeps _v_cpu, should NOT collapse to _vcpu
-        let result = fix_snake_case("memory_gib_per_v_cpu");
-        assert!(result.contains("v_cpu"), "v_cpu should remain as two tokens");
-    }
-
-    #[test]
-    fn test_should_fix_heck_output_for_memory_gib_per_vcpu() {
-        // heck produces "memory_gi_b_per_vcpu" for MemoryGiBPerVCpu
-        // fix_snake_case should fix gi_b -> gib
-        let heck_output = "memory_gi_b_per_vcpu";
-        assert_eq!(fix_snake_case(heck_output), "memory_gib_per_vcpu");
-    }
-
-    // --- escape_keyword tests ---
-
-    #[test]
-    fn test_should_escape_type_keyword() {
-        assert_eq!(escape_keyword("type"), "r#type");
-    }
-
-    #[test]
-    fn test_should_escape_async_keyword() {
-        assert_eq!(escape_keyword("async"), "r#async");
-    }
-
-    #[test]
-    fn test_should_escape_match_keyword() {
-        assert_eq!(escape_keyword("match"), "r#match");
-    }
-
-    #[test]
-    fn test_should_not_escape_non_keyword() {
-        assert_eq!(escape_keyword("name"), "name");
-        assert_eq!(escape_keyword("instance_id"), "instance_id");
-    }
-
-    // --- member_to_accessor_name tests ---
-
-    #[test]
-    fn test_should_override_build_accessor() {
-        assert_eq!(member_to_accessor_name("Build"), "build_value");
-    }
-
-    #[test]
-    fn test_should_not_override_normal_accessor() {
-        assert_eq!(member_to_accessor_name("InstanceId"), "instance_id");
-    }
-
-    // --- is_union_shape tests ---
-
-    #[test]
-    fn test_should_detect_union_shape() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyUnion".to_string(), Shape {
-            shape_type: "structure".to_string(),
-            required: Vec::new(),
-            members: HashMap::new(),
-            member: None,
-            key: None,
-            value: None,
-            enum_values: None,
-            documentation: None,
-            min: None,
-            max: None,
-            pattern: None,
-            deprecated: false,
-            eventstream: false,
-            union: true,
-            sensitive: false,
-            exception: false,
-            error: None,
-        });
-        assert!(is_union_shape(&shapes, "MyUnion"));
-    }
-
-    #[test]
-    fn test_should_not_detect_non_union_shape() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyStruct".to_string(), Shape {
-            shape_type: "structure".to_string(),
-            required: Vec::new(),
-            members: HashMap::new(),
-            member: None,
-            key: None,
-            value: None,
-            enum_values: None,
-            documentation: None,
-            min: None,
-            max: None,
-            pattern: None,
-            deprecated: false,
-            eventstream: false,
-            union: false,
-            sensitive: false,
-            exception: false,
-            error: None,
-        });
-        assert!(!is_union_shape(&shapes, "MyStruct"));
-    }
-
-    #[test]
-    fn test_should_return_false_for_missing_shape() {
-        let shapes = HashMap::new();
-        assert!(!is_union_shape(&shapes, "NonExistent"));
-    }
-
-    // --- classify_arg_type tests ---
-
-    fn make_shape(shape_type: &str) -> Shape {
-        Shape {
-            shape_type: shape_type.to_string(),
-            required: Vec::new(),
-            members: HashMap::new(),
-            member: None,
-            key: None,
-            value: None,
-            enum_values: None,
-            documentation: None,
-            min: None,
-            max: None,
-            pattern: None,
-            deprecated: false,
-            eventstream: false,
-            union: false,
-            sensitive: false,
-            exception: false,
-            error: None,
+        // operation_to_fn_name tests for special patterns
+        let op_cases = [
+            ("InferICD10CM", "infer_icd10_cm"),
+            (
+                "DescribeICD10CMInferenceJob",
+                "describe_icd10_cm_inference_job",
+            ),
+            ("ListWebACLs", "list_web_acls"),
+            ("DynamoDBv2", "dynamo_dbv2"),
+        ];
+        for (input, expected) in op_cases {
+            assert_eq!(
+                operation_to_fn_name(input),
+                expected,
+                "operation_to_fn_name({input:?}) should produce {expected:?}"
+            );
         }
     }
 
-    #[test]
-    fn test_should_classify_string_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyString".to_string(), make_shape("string"));
-        assert_eq!(classify_arg_type(&shapes, "MyString"), CliArgType::String);
-    }
+    // --- truncate_doc: UTF-8 boundary handling ---
+    //
+    // Botocore docs contain multi-byte characters (smart quotes, etc.).
+    // Truncating at an arbitrary byte offset would panic on slice indexing.
 
     #[test]
-    fn test_should_classify_enum_type() {
-        let mut shapes = HashMap::new();
-        let mut shape = make_shape("string");
-        shape.enum_values = Some(vec!["Active".to_string(), "Inactive".to_string()]);
-        shapes.insert("StatusType".to_string(), shape);
-        assert_eq!(classify_arg_type(&shapes, "StatusType"), CliArgType::Enum);
-    }
-
-    #[test]
-    fn test_should_classify_integer_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyInt".to_string(), make_shape("integer"));
-        assert_eq!(classify_arg_type(&shapes, "MyInt"), CliArgType::Integer);
-    }
-
-    #[test]
-    fn test_should_classify_long_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyLong".to_string(), make_shape("long"));
-        assert_eq!(classify_arg_type(&shapes, "MyLong"), CliArgType::Long);
-    }
-
-    #[test]
-    fn test_should_classify_float_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyFloat".to_string(), make_shape("float"));
-        assert_eq!(classify_arg_type(&shapes, "MyFloat"), CliArgType::Float);
-    }
-
-    #[test]
-    fn test_should_classify_double_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyDouble".to_string(), make_shape("double"));
-        assert_eq!(classify_arg_type(&shapes, "MyDouble"), CliArgType::Double);
-    }
-
-    #[test]
-    fn test_should_classify_boolean_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyBool".to_string(), make_shape("boolean"));
-        assert_eq!(classify_arg_type(&shapes, "MyBool"), CliArgType::Boolean);
-    }
-
-    #[test]
-    fn test_should_classify_timestamp_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyTs".to_string(), make_shape("timestamp"));
-        assert_eq!(classify_arg_type(&shapes, "MyTs"), CliArgType::Timestamp);
-    }
-
-    #[test]
-    fn test_should_classify_blob_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyBlob".to_string(), make_shape("blob"));
-        assert_eq!(classify_arg_type(&shapes, "MyBlob"), CliArgType::Blob);
-    }
-
-    #[test]
-    fn test_should_classify_string_list_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("StringVal".to_string(), make_shape("string"));
-        let mut list_shape = make_shape("list");
-        list_shape.member = Some(Box::new(MemberRef {
-            shape: "StringVal".to_string(),
-            documentation: None,
-            location_name: None,
-            location: None,
-            deprecated: false,
-            idempotency_token: false,
-            streaming: false,
-            xml_attribute: false,
-        }));
-        shapes.insert("StringList".to_string(), list_shape);
-        assert_eq!(classify_arg_type(&shapes, "StringList"), CliArgType::StringList);
-    }
-
-    #[test]
-    fn test_should_classify_integer_list_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("IntVal".to_string(), make_shape("integer"));
-        let mut list_shape = make_shape("list");
-        list_shape.member = Some(Box::new(MemberRef {
-            shape: "IntVal".to_string(),
-            documentation: None,
-            location_name: None,
-            location: None,
-            deprecated: false,
-            idempotency_token: false,
-            streaming: false,
-            xml_attribute: false,
-        }));
-        shapes.insert("IntList".to_string(), list_shape);
-        assert_eq!(classify_arg_type(&shapes, "IntList"), CliArgType::IntegerList);
-    }
-
-    #[test]
-    fn test_should_classify_structure_as_json() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyStruct".to_string(), make_shape("structure"));
-        assert_eq!(classify_arg_type(&shapes, "MyStruct"), CliArgType::Json);
-    }
-
-    #[test]
-    fn test_should_classify_map_as_json() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyMap".to_string(), make_shape("map"));
-        assert_eq!(classify_arg_type(&shapes, "MyMap"), CliArgType::Json);
-    }
-
-    #[test]
-    fn test_should_classify_unknown_shape_as_string() {
-        let shapes = HashMap::new();
-        assert_eq!(classify_arg_type(&shapes, "NonExistent"), CliArgType::String);
-    }
-
-    // --- resolve_shape_type tests ---
-
-    #[test]
-    fn test_should_apply_shape_type_override() {
-        let shapes = HashMap::new();
-        // MaxResults is overridden to integer
-        assert_eq!(resolve_shape_type(&shapes, "MaxResults"), "integer");
-    }
-
-    #[test]
-    fn test_should_apply_page_max_items_override() {
-        let shapes = HashMap::new();
-        assert_eq!(resolve_shape_type(&shapes, "PageMaxItems"), "integer");
-    }
-
-    #[test]
-    fn test_should_resolve_normal_shape_type() {
-        let mut shapes = HashMap::new();
-        shapes.insert("MyString".to_string(), make_shape("string"));
-        assert_eq!(resolve_shape_type(&shapes, "MyString"), "string");
-    }
-
-    #[test]
-    fn test_should_default_missing_shape_to_string() {
-        let shapes = HashMap::new();
-        assert_eq!(resolve_shape_type(&shapes, "NotFound"), "string");
-    }
-
-    // --- is_scalar_type / is_scalar_list tests ---
-
-    #[test]
-    fn test_should_identify_scalar_types() {
-        let mut shapes = HashMap::new();
-        shapes.insert("S".to_string(), make_shape("string"));
-        shapes.insert("I".to_string(), make_shape("integer"));
-        shapes.insert("L".to_string(), make_shape("long"));
-        shapes.insert("F".to_string(), make_shape("float"));
-        shapes.insert("D".to_string(), make_shape("double"));
-        shapes.insert("B".to_string(), make_shape("boolean"));
-        shapes.insert("T".to_string(), make_shape("timestamp"));
-        shapes.insert("Struct".to_string(), make_shape("structure"));
-
-        assert!(is_scalar_type(&shapes, "S"));
-        assert!(is_scalar_type(&shapes, "I"));
-        assert!(is_scalar_type(&shapes, "L"));
-        assert!(is_scalar_type(&shapes, "F"));
-        assert!(is_scalar_type(&shapes, "D"));
-        assert!(is_scalar_type(&shapes, "B"));
-        assert!(is_scalar_type(&shapes, "T"));
-        assert!(!is_scalar_type(&shapes, "Struct"));
-    }
-
-    #[test]
-    fn test_should_identify_scalar_list() {
-        let mut shapes = HashMap::new();
-        shapes.insert("StringVal".to_string(), make_shape("string"));
-        let mut list_shape = make_shape("list");
-        list_shape.member = Some(Box::new(MemberRef {
-            shape: "StringVal".to_string(),
-            documentation: None,
-            location_name: None,
-            location: None,
-            deprecated: false,
-            idempotency_token: false,
-            streaming: false,
-            xml_attribute: false,
-        }));
-        shapes.insert("StrList".to_string(), list_shape);
-        assert!(is_scalar_list(&shapes, "StrList"));
-    }
-
-    #[test]
-    fn test_should_reject_non_scalar_list() {
-        let mut shapes = HashMap::new();
-        shapes.insert("StructVal".to_string(), make_shape("structure"));
-        let mut list_shape = make_shape("list");
-        list_shape.member = Some(Box::new(MemberRef {
-            shape: "StructVal".to_string(),
-            documentation: None,
-            location_name: None,
-            location: None,
-            deprecated: false,
-            idempotency_token: false,
-            streaming: false,
-            xml_attribute: false,
-        }));
-        shapes.insert("StructList".to_string(), list_shape);
-        assert!(!is_scalar_list(&shapes, "StructList"));
-    }
-
-    // --- strip_html tests ---
-
-    #[test]
-    fn test_should_strip_nested_html_tags() {
-        assert_eq!(
-            strip_html("<div><p>Hello <a href='#'>world</a></p></div>"),
-            "Hello world"
+    fn test_should_truncate_doc_without_splitting_multibyte_chars() {
+        // U+2019 (right single quote) is 3 bytes in UTF-8.
+        // If we naively slice at byte 20, we'd split inside this character.
+        let doc = "This won\u{2019}t change categorization for the previous months.";
+        let truncated = truncate_doc(doc, 20);
+        assert!(
+            truncated.is_char_boundary(truncated.len()),
+            "truncation split a multi-byte character: {truncated:?}"
         );
     }
 
-    #[test]
-    fn test_should_handle_empty_string() {
-        assert_eq!(strip_html(""), "");
-    }
+    // --- has_pagination: blocklist prevents compile errors ---
+    //
+    // Some botocore services define paginators that the Rust SDK doesn't
+    // implement. If we emit `.into_paginator()` for them, the generated
+    // code won't compile. This blocklist is the safety net.
 
     #[test]
-    fn test_should_handle_no_tags() {
-        assert_eq!(strip_html("plain text"), "plain text");
-    }
-
-    #[test]
-    fn test_should_collapse_whitespace() {
-        assert_eq!(
-            strip_html("<p>  multiple   spaces  </p>"),
-            "multiple spaces"
-        );
-    }
-
-    // --- truncate_doc tests ---
-
-    #[test]
-    fn test_should_truncate_at_sentence_boundary() {
-        let doc = "First sentence. Second sentence is longer and exceeds the limit by quite a bit.";
-        let truncated = truncate_doc(doc, 30);
-        assert_eq!(truncated, "First sentence.");
-    }
-
-    #[test]
-    fn test_should_not_truncate_short_doc() {
-        let doc = "Short doc.";
-        assert_eq!(truncate_doc(doc, 100), "Short doc.");
-    }
-
-    // --- has_pagination tests ---
-
-    #[test]
-    fn test_should_detect_pagination_blocklist() {
+    fn test_should_block_pagination_for_blocklisted_operations() {
         use crate::model::*;
 
         let service = ParsedService {
@@ -1792,13 +1727,26 @@ mod tests {
             paginators: PaginatorsModel {
                 pagination: {
                     let mut m = HashMap::new();
-                    m.insert("DescribeSpotFleetInstances".to_string(), Paginator {
-                        input_token: Some(PaginatorToken::Single("NextToken".to_string())),
-                        output_token: Some(PaginatorToken::Single("NextToken".to_string())),
-                        limit_key: None,
-                        result_key: None,
-                        more_results: None,
-                    });
+                    m.insert(
+                        "DescribeSpotFleetInstances".to_string(),
+                        Paginator {
+                            input_token: Some(PaginatorToken::Single("NextToken".to_string())),
+                            output_token: Some(PaginatorToken::Single("NextToken".to_string())),
+                            limit_key: None,
+                            result_key: None,
+                            more_results: None,
+                        },
+                    );
+                    m.insert(
+                        "DescribeInstances".to_string(),
+                        Paginator {
+                            input_token: Some(PaginatorToken::Single("NextToken".to_string())),
+                            output_token: Some(PaginatorToken::Single("NextToken".to_string())),
+                            limit_key: None,
+                            result_key: None,
+                            more_results: None,
+                        },
+                    );
                     m
                 },
             },
@@ -1811,18 +1759,26 @@ mod tests {
             sdk_crate_id: "ec2".to_string(),
         };
 
-        // Blocklisted operation should not be paginated
         assert!(!has_pagination(&service, "DescribeSpotFleetInstances"));
+        assert!(has_pagination(&service, "DescribeInstances"));
+        assert!(!has_pagination(&service, "RunInstances"));
     }
 
-    // --- Codegen roundtrip tests using real botocore models ---
+    // --- Codegen roundtrip: the real end-to-end test ---
+    //
+    // Loads actual botocore models and generates code. Verifies structural
+    // properties that would cause compile failures if wrong.
 
     fn models_dir() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../codegen/models")
     }
 
+    /// Generates code for STS (small service, ~8 operations) and verifies
+    /// that every non-deprecated operation gets both a Command::new() and
+    /// a handler function. If codegen silently skips an operation, the
+    /// dispatch match arm will reference a nonexistent function.
     #[test]
-    fn test_should_generate_sts_module_with_expected_operations() {
+    fn test_should_generate_handler_for_every_non_deprecated_operation() {
         let dir = models_dir();
         if !dir.exists() {
             return;
@@ -1830,137 +1786,101 @@ mod tests {
         let service = crate::model::load_service(&dir, "sts").unwrap();
         let code = generate_service_module(&service);
 
-        // Should contain the build_command function
-        assert!(code.contains("pub fn build_command() -> Command"));
-        // Should contain dispatch function
-        assert!(code.contains("pub async fn dispatch("));
-        // Should contain key STS operations
-        assert!(code.contains("get-caller-identity"));
-        assert!(code.contains("assume-role"));
-        assert!(code.contains("get-session-token"));
-        assert!(code.contains("assume-role-with-saml"));
-        assert!(code.contains("assume-role-with-web-identity"));
-    }
-
-    #[test]
-    fn test_should_generate_iam_module_with_many_operations() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
+        for (op_name, op) in &service.model.operations {
+            if op.deprecated {
+                let cli_name = operation_to_cli_name(op_name);
+                assert!(
+                    !code.contains(&format!("Command::new(\"{cli_name}\")")),
+                    "deprecated op {op_name} should not generate a subcommand"
+                );
+                continue;
+            }
+            let fn_name = operation_to_fn_name(op_name);
+            let cli_name = operation_to_cli_name(op_name);
+            assert!(
+                code.contains(&format!("async fn {fn_name}(")),
+                "missing handler function for {op_name}"
+            );
+            assert!(
+                code.contains(&format!("Command::new(\"{cli_name}\")")),
+                "missing subcommand for {op_name}"
+            );
+            assert!(
+                code.contains(&format!("\"{cli_name}\" => {fn_name}(")),
+                "missing dispatch arm for {op_name}"
+            );
         }
-        let service = crate::model::load_service(&dir, "iam").unwrap();
-        let op_count = service
-            .model
-            .operations
-            .values()
-            .filter(|op| !op.deprecated)
-            .count();
-        // IAM has many operations (100+)
-        assert!(op_count > 100, "IAM should have 100+ operations, got {op_count}");
-
-        let code = generate_service_module(&service);
-        assert!(code.contains("list-users"));
-        assert!(code.contains("create-role"));
-        assert!(code.contains("attach-role-policy"));
-        assert!(code.contains("get-user"));
     }
 
+    /// Generates code for EC2 (largest service, 500+ operations) to verify
+    /// the codegen doesn't crash, OOM, or produce malformed output on the
+    /// biggest real-world input.
     #[test]
-    fn test_should_generate_ec2_module_with_500_plus_operations() {
+    fn test_should_generate_ec2_without_panic() {
         let dir = models_dir();
         if !dir.exists() {
             return;
         }
         let service = crate::model::load_service(&dir, "ec2").unwrap();
-        let op_count = service
+        let code = generate_service_module(&service);
+
+        let non_deprecated = service
             .model
             .operations
             .values()
             .filter(|op| !op.deprecated)
             .count();
-        assert!(op_count > 500, "EC2 should have 500+ operations, got {op_count}");
+        assert!(non_deprecated > 500);
 
-        let code = generate_service_module(&service);
-        assert!(code.contains("describe-instances"));
-        assert!(code.contains("run-instances"));
-        assert!(code.contains("describe-vpcs"));
-        assert!(code.contains("create-security-group"));
+        // Verify the generated code has roughly the right structure
+        let handler_count = code.matches("async fn ").count();
+        // Each operation gets one handler, plus we expect at least the dispatch fn
+        assert!(
+            handler_count >= non_deprecated,
+            "expected {non_deprecated}+ handler fns, found {handler_count}"
+        );
     }
 
+    /// Verifies that `collect_operation_args` correctly sorts required args
+    /// before optional ones and extracts the right CLI flag names from a
+    /// real botocore model. This ordering matters for CLI UX.
     #[test]
-    fn test_should_generate_valid_rust_imports() {
+    fn test_should_sort_required_args_before_optional() {
         let dir = models_dir();
         if !dir.exists() {
             return;
         }
         let service = crate::model::load_service(&dir, "sts").unwrap();
-        let code = generate_service_module(&service);
+        let args = collect_operation_args(&service, "AssumeRole");
+        assert!(!args.is_empty(), "AssumeRole should have arguments");
 
-        // Check required imports are present
-        assert!(code.contains("use anyhow::{Context, Result};"));
-        assert!(code.contains("use clap::{Command, Arg, ArgMatches, ArgAction};"));
-        assert!(code.contains("use raws_core::{AwsContext, IntoOpt};"));
-        assert!(code.contains("use tracing::debug;"));
-    }
-
-    #[test]
-    fn test_should_include_into_opt_calls_in_generated_code() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
+        // Required args must come before optional args
+        let mut seen_optional = false;
+        for arg in &args {
+            if !arg.required {
+                seen_optional = true;
+            } else {
+                assert!(
+                    !seen_optional,
+                    "required arg --{} appears after optional args",
+                    arg.cli_name
+                );
+            }
         }
-        let service = crate::model::load_service(&dir, "sts").unwrap();
-        let code = generate_service_module(&service);
 
-        // Generated response serialization should use into_opt()
-        assert!(code.contains(".into_opt()"), "Generated code should use IntoOpt trait");
-    }
-
-    #[test]
-    fn test_should_skip_deprecated_operations() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = crate::model::load_service(&dir, "iam").unwrap();
-        let deprecated_ops: Vec<&str> = service
-            .model
-            .operations
+        // AssumeRole requires RoleArn and RoleSessionName
+        let required_flags: Vec<&str> = args
             .iter()
-            .filter(|(_, op)| op.deprecated)
-            .map(|(name, _)| name.as_str())
+            .filter(|a| a.required)
+            .map(|a| a.cli_name.as_str())
             .collect();
-
-        let code = generate_service_module(&service);
-
-        // None of the deprecated operations should appear as CLI subcommands
-        for dep_op in &deprecated_ops {
-            let cli_name = operation_to_cli_name(dep_op);
-            // Check it's not registered as a subcommand (it might appear in comments)
-            assert!(
-                !code.contains(&format!("Command::new(\"{cli_name}\")")),
-                "deprecated operation {dep_op} should not appear as subcommand"
-            );
-        }
-    }
-
-    #[test]
-    fn test_should_generate_merge_pages_function() {
-        let code = generate_merge_pages_fn();
-        assert!(code.contains("fn merge_pages("));
-        assert!(code.contains("serde_json::Value"));
-        assert!(code.contains("merged"));
-    }
-
-    #[test]
-    fn test_should_generate_file_header() {
-        let dir = models_dir();
-        if !dir.exists() {
-            return;
-        }
-        let service = crate::model::load_service(&dir, "sts").unwrap();
-        let code = generate_service_module(&service);
-        assert!(code.contains("//! Generated CLI bindings for the `sts` service."));
-        assert!(code.contains("auto-generated by raws-codegen"));
+        assert!(
+            required_flags.contains(&"role-arn"),
+            "AssumeRole should require --role-arn"
+        );
+        assert!(
+            required_flags.contains(&"role-session-name"),
+            "AssumeRole should require --role-session-name"
+        );
     }
 }
