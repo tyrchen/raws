@@ -809,6 +809,36 @@ fn collect_deserialize_shapes(service: &ParsedService) -> Vec<String> {
         }
     }
 
+    // CRITICAL FIX: Ensure structure item/value types are included for all list/map shapes.
+    // When generate_list_deserializer or generate_map_deserializer creates code for
+    // complex types, it calls deserialize_{item}() which must exist. collect_shape_tree
+    // should handle this, but we add this as a safety net to ensure all required
+    // deserializers are generated.
+    let collected_shapes: Vec<String> = needed.iter().cloned().collect();
+    for shape_name in &collected_shapes {
+        if let Some(shape) = shapes.get(shape_name) {
+            match shape.shape_type.as_str() {
+                "list" => {
+                    if let Some(ref member) = shape.member {
+                        let item_type = resolve_shape_type(shapes, &member.shape);
+                        if item_type == "structure" || item_type == "list" || item_type == "map" {
+                            collect_shape_tree(shapes, &member.shape, &mut needed, 0);
+                        }
+                    }
+                }
+                "map" => {
+                    if let Some(ref val) = shape.value {
+                        let val_type = resolve_shape_type(shapes, &val.shape);
+                        if val_type == "structure" || val_type == "list" || val_type == "map" {
+                            collect_shape_tree(shapes, &val.shape, &mut needed, 0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut result: Vec<String> = needed.into_iter().collect();
     result.sort();
     result
@@ -827,20 +857,34 @@ fn collect_shape_tree(
     let Some(shape) = shapes.get(shape_name) else {
         return;
     };
-    // Skip empty structures - the SDK may not export types with no members.
-    if shape.shape_type == "structure" && shape.members.is_empty() {
-        needed.remove(shape_name);
-        return;
-    }
+    // Note: We used to skip empty structures, but some empty structures are still
+    // referenced and need deserializers generated. The SDK should handle empty builders.
+    // if shape.shape_type == "structure" && shape.members.is_empty() {
+    //     needed.remove(shape_name);
+    //     return;
+    // }
     match shape.shape_type.as_str() {
         "structure" => {
+            // For unions, ALL member shapes need deserializers (including scalars wrapped in structures)
+            let is_union = is_union_shape(shapes, shape_name);
             for mref in shape.members.values() {
                 let child_type = resolve_shape_type(shapes, &mref.shape);
-                match child_type {
-                    "structure" | "list" | "map" => {
-                        collect_shape_tree(shapes, &mref.shape, needed, depth + 1);
+                if is_union {
+                    // Union members: collect structure, list, and map types
+                    match child_type {
+                        "structure" | "list" | "map" => {
+                            collect_shape_tree(shapes, &mref.shape, needed, depth + 1);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                } else {
+                    // Regular structures: collect nested complex types
+                    match child_type {
+                        "structure" | "list" | "map" => {
+                            collect_shape_tree(shapes, &mref.shape, needed, depth + 1);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
