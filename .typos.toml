@@ -1,0 +1,7 @@
+# Typos configuration for raws project
+#
+# AWS service names that look like typos but are intentionally spelled that way
+
+[default.extend-words]
+# Amazon Braket is a quantum computing service
+braket = braket

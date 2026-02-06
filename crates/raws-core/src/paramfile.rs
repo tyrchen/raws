@@ -292,4 +292,119 @@ mod tests {
         assert!(!is_param_file_uri("Key=Value"));
         assert!(!is_param_file_uri(""));
     }
+
+    // ========================================================================
+    // Additional edge cases for awscli parity
+    // ========================================================================
+
+    #[test]
+    fn test_should_expand_tilde_only() {
+        // Just "~" should expand to home directory
+        let expanded = expand_tilde("~");
+        assert!(!expanded.starts_with('~'));
+        assert!(!expanded.is_empty());
+    }
+
+    #[test]
+    fn test_should_not_expand_tilde_with_username() {
+        // ~otheruser should not be expanded (we only expand ~/...)
+        let input = "~otheruser/file.txt";
+        let expanded = expand_tilde(input);
+        assert_eq!(expanded, input);
+    }
+
+    #[test]
+    fn test_should_expand_multiple_env_vars() {
+        // SAFETY: test-only, single-threaded access to env vars with unique names
+        unsafe { std::env::set_var("RAWS_TEST_DIR_A", "/home") };
+        unsafe { std::env::set_var("RAWS_TEST_DIR_B", "user") };
+        let result = expand_env_vars("$RAWS_TEST_DIR_A/$RAWS_TEST_DIR_B/file.json");
+        assert_eq!(result, "/home/user/file.json");
+        unsafe { std::env::remove_var("RAWS_TEST_DIR_A") };
+        unsafe { std::env::remove_var("RAWS_TEST_DIR_B") };
+    }
+
+    #[test]
+    fn test_should_handle_dollar_followed_by_special_char() {
+        // $ followed by a non-alphanumeric, non-brace char should preserve $
+        let result = expand_env_vars("price is $/each");
+        assert_eq!(result, "price is $/each");
+    }
+
+    #[test]
+    fn test_should_handle_consecutive_dollars() {
+        let result = expand_env_vars("$$");
+        assert_eq!(result, "$$");
+    }
+
+    #[test]
+    fn test_should_preserve_unset_unbraced_env_var() {
+        let result = expand_env_vars("$RAWS_DEFINITELY_NOT_SET_XYZ123/file");
+        assert_eq!(result, "$RAWS_DEFINITELY_NOT_SET_XYZ123/file");
+    }
+
+    #[test]
+    fn test_should_expand_env_var_at_end_of_string() {
+        // SAFETY: test-only, single-threaded access
+        unsafe { std::env::set_var("RAWS_TEST_SUFFIX", "end") };
+        let result = expand_env_vars("start/$RAWS_TEST_SUFFIX");
+        assert_eq!(result, "start/end");
+        unsafe { std::env::remove_var("RAWS_TEST_SUFFIX") };
+    }
+
+    #[test]
+    fn test_should_expand_braced_env_var_with_underscores() {
+        // SAFETY: test-only
+        unsafe { std::env::set_var("RAWS_TEST_UNDER_SCORE", "works") };
+        let result = expand_env_vars("${RAWS_TEST_UNDER_SCORE}");
+        assert_eq!(result, "works");
+        unsafe { std::env::remove_var("RAWS_TEST_UNDER_SCORE") };
+    }
+
+    #[test]
+    fn test_should_resolve_file_with_spaces_in_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("my file.json");
+        std::fs::write(&file_path, "content with spaces").unwrap();
+
+        let input = format!("file://{}", file_path.display());
+        let result = resolve_param_value(&input).unwrap();
+        assert_eq!(result, b"content with spaces");
+    }
+
+    #[test]
+    fn test_should_resolve_file_with_empty_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("empty.json");
+        std::fs::write(&file_path, "").unwrap();
+
+        let input = format!("file://{}", file_path.display());
+        let result = resolve_param_value(&input).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_should_resolve_fileb_with_empty_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("empty.bin");
+        std::fs::write(&file_path, b"").unwrap();
+
+        let input = format!("fileb://{}", file_path.display());
+        let result = resolve_param_value(&input).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_should_passthrough_value_starting_with_file_but_not_protocol() {
+        // "filename.txt" should not be treated as file:// URI
+        let result = resolve_param_value("filename.txt").unwrap();
+        assert_eq!(result, b"filename.txt");
+    }
+
+    #[test]
+    fn test_should_not_detect_partial_file_prefix() {
+        // "file:" without "//" should not be detected as file URI
+        assert!(!is_param_file_uri("file:path"));
+        assert!(!is_param_file_uri("fileb:path"));
+    }
 }

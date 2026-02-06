@@ -48,7 +48,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 
 # AWS SDK
-aws-config = { version = "1.8.13", features = ["behavior-version-latest"] }
+aws-config = { version = "1.8.13", features = ["behavior-version-latest", "credentials-login"] }
 aws-smithy-types = "1.4.3"
 # Hand-written service dependencies (always required)
 aws-sdk-s3 = "1.122.0"

@@ -18,7 +18,7 @@ impl Formatter for TableFormatter {
             Value::Array(items) if !items.is_empty() => {
                 format_array_as_table(items, writer)?;
             }
-            Value::Object(obj) => {
+            Value::Object(obj) if !obj.is_empty() => {
                 // Check for common AWS pattern: single key with array value
                 if obj.len() == 1
                     && let Some((key, Value::Array(items))) = obj.iter().next()
@@ -32,6 +32,9 @@ impl Formatter for TableFormatter {
                 }
                 // Single object: render as key-value table
                 format_single_object(obj, writer)?;
+            }
+            Value::Object(_) => {
+                // Empty object: produce no output (awscli parity)
             }
             other => {
                 // Scalar values: just print them
@@ -301,5 +304,117 @@ mod tests {
         assert!(result.contains("us-east-1"));
         assert!(result.contains("Output"));
         assert!(result.contains("json"));
+    }
+
+    // ========================================================================
+    // awscli parity: additional table format tests
+    // ========================================================================
+
+    #[test]
+    fn test_should_format_number_scalar_in_table() {
+        let mut output = Vec::new();
+        TableFormatter.format(&json!(42), &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        assert!(result.contains("42"));
+    }
+
+    #[test]
+    fn test_should_format_false_scalar_in_table() {
+        let mut output = Vec::new();
+        TableFormatter.format(&json!(false), &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        assert!(result.contains("False"));
+    }
+
+    #[test]
+    fn test_should_format_sts_get_caller_identity_as_table() {
+        // STS GetCallerIdentity is a common multi-key object (not single-key-with-list)
+        let value = json!({
+            "UserId": "AIDAEXAMPLE",
+            "Account": "123456789012",
+            "Arn": "arn:aws:iam::123456789012:user/testuser"
+        });
+        let mut output = Vec::new();
+        TableFormatter.format(&value, &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        // Should render as key-value table
+        assert!(result.contains("Account"));
+        assert!(result.contains("123456789012"));
+        assert!(result.contains("UserId"));
+        assert!(result.contains("AIDAEXAMPLE"));
+        assert!(result.contains("Arn"));
+    }
+
+    #[test]
+    fn test_should_format_single_key_with_scalar_as_key_value() {
+        // Single key with non-array value -> key-value table, not label format
+        let value = json!({"ChangeToken": "abc123"});
+        let mut output = Vec::new();
+        TableFormatter.format(&value, &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        assert!(result.contains("ChangeToken"));
+        assert!(result.contains("abc123"));
+    }
+
+    #[test]
+    fn test_should_handle_objects_with_null_values_in_table() {
+        let value = json!([
+            {"Name": "a", "Value": null},
+            {"Name": "b", "Value": "present"}
+        ]);
+        let mut output = Vec::new();
+        TableFormatter.format(&value, &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        assert!(result.contains("None"));
+        assert!(result.contains("present"));
+    }
+
+    #[test]
+    fn test_should_handle_objects_with_boolean_values_in_table() {
+        let value = json!([
+            {"Feature": "encryption", "Enabled": true},
+            {"Feature": "logging", "Enabled": false}
+        ]);
+        let mut output = Vec::new();
+        TableFormatter.format(&value, &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        assert!(result.contains("True"));
+        assert!(result.contains("False"));
+        assert!(result.contains("encryption"));
+        assert!(result.contains("logging"));
+    }
+
+    #[test]
+    fn test_should_preserve_header_order_across_objects() {
+        // Headers should be collected in insertion order from all objects.
+        // Note: serde_json::Map uses BTreeMap by default, so keys are sorted
+        // alphabetically. We use keys that are already sorted to test the
+        // de-duplication logic.
+        let items = vec![json!({"A": 1, "B": 2}), json!({"B": 3, "C": 4})];
+        let headers = collect_headers(&items);
+        // A and B from first object, then C (new) from second
+        assert_eq!(headers, vec!["A", "B", "C"]);
+    }
+
+    #[test]
+    fn test_should_format_single_row_table() {
+        let value = json!([{"Id": "i-001", "Type": "t3.micro"}]);
+        let mut output = Vec::new();
+        TableFormatter.format(&value, &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        assert!(result.contains("Id"));
+        assert!(result.contains("Type"));
+        assert!(result.contains("i-001"));
+        assert!(result.contains("t3.micro"));
+    }
+
+    #[test]
+    fn test_should_format_empty_object_as_empty_table() {
+        let value = json!({});
+        let mut output = Vec::new();
+        TableFormatter.format(&value, &mut output).unwrap();
+        let result = String::from_utf8(output).unwrap();
+        // Empty object should produce an empty table (just a newline from the table)
+        assert!(result.trim().is_empty());
     }
 }

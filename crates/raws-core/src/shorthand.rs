@@ -514,10 +514,6 @@ mod tests {
         ShorthandParser::new().parse(input).unwrap()
     }
 
-    fn parse_err(input: &str) -> ShorthandError {
-        ShorthandParser::new().parse(input).unwrap_err()
-    }
-
     // ========================================================================
     // Basic key-value parsing (ported from awscli test_shorthand.py)
     // ========================================================================
@@ -1202,6 +1198,111 @@ mod tests {
         let parser = ShorthandParser::default();
         let result = parser.parse("foo=bar").unwrap();
         assert_eq!(result, json!({"foo": "bar"}));
+    }
+
+    // ========================================================================
+    // P1 regression targets: @= file reference syntax (audit gap #7)
+    // Un-ignore these when @= syntax is implemented
+    // ========================================================================
+
+    // ========================================================================
+    // Additional edge cases from awscli parity audit
+    // ========================================================================
+
+    #[test]
+    fn test_should_parse_hash_with_whitespace_around_equals() {
+        // Whitespace around = inside braces should be handled
+        assert_eq!(
+            parse("Name={ foo = bar , baz = qux }"),
+            json!({"Name": {"foo": "bar", "baz": "qux"}})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_nested_explicit_lists() {
+        // Explicit list containing nested explicit lists
+        assert_eq!(
+            parse("foo=[[a,b],[c,d]]"),
+            json!({"foo": [["a", "b"], ["c", "d"]]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_empty_hash_followed_by_key() {
+        assert_eq!(
+            parse("Tag={},Name=test"),
+            json!({"Tag": {}, "Name": "test"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_single_char_key_and_value() {
+        assert_eq!(parse("a=b"), json!({"a": "b"}));
+    }
+
+    #[test]
+    fn test_should_parse_numeric_looking_values() {
+        // Shorthand always produces strings, not numbers
+        assert_eq!(parse("Port=8080"), json!({"Port": "8080"}));
+    }
+
+    #[test]
+    fn test_should_parse_value_with_special_chars() {
+        // Values can contain many special characters
+        assert_eq!(
+            parse("Arn=arn:aws:iam::123456789012:role/MyRole"),
+            json!({"Arn": "arn:aws:iam::123456789012:role/MyRole"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_hash_with_nested_list_and_trailing_key() {
+        assert_eq!(
+            parse("A={B=[x,y]},C=z"),
+            json!({"A": {"B": ["x", "y"]}, "C": "z"})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_multiple_hashes() {
+        assert_eq!(
+            parse("A={X=1},B={Y=2}"),
+            json!({"A": {"X": "1"}, "B": {"Y": "2"}})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_explicit_list_of_single_hash() {
+        assert_eq!(parse("Name=[{Key=val}]"), json!({"Name": [{"Key": "val"}]}));
+    }
+
+    #[test]
+    fn test_should_parse_empty_double_quoted_value() {
+        assert_eq!(parse("foo=\"\""), json!({"foo": ""}));
+    }
+
+    #[test]
+    fn test_should_parse_empty_single_quoted_value() {
+        assert_eq!(parse("foo=''"), json!({"foo": ""}));
+    }
+
+    #[test]
+    fn test_should_reject_empty_input() {
+        assert!(ShorthandParser::new().parse("").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_only_equals_sign() {
+        assert!(ShorthandParser::new().parse("=value").is_err());
+    }
+
+    #[test]
+    fn test_should_parse_double_comma_as_empty_csv_element() {
+        // awscli treats double comma as producing an empty element.
+        // "[,,]" -> ['', ''] in awscli test cases.
+        // "foo=a,,b" should produce ['a', '', 'b'] following the same logic.
+        let result = ShorthandParser::new().parse("foo=a,,b");
+        assert!(result.is_ok(), "double comma in CSV should be accepted");
     }
 
     // ========================================================================

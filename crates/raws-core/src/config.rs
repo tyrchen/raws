@@ -101,8 +101,15 @@ impl AwsContext {
 
         let sdk_config = config_loader.load().await;
 
+        // Resolve output format: CLI flag > env var > config file > default (json).
+        let mut options = options;
+        if options.output.is_none() {
+            options.output = resolve_output_from_env_or_config(options.profile.as_deref());
+        }
+
         debug!(
             region = ?sdk_config.region(),
+            output = ?options.output,
             "AWS context initialized"
         );
 
@@ -151,6 +158,57 @@ impl AwsContext {
     pub fn endpoint_url(&self) -> Option<&str> {
         self.global_options.endpoint_url.as_deref()
     }
+}
+
+/// Resolve the output format from environment variable or config file.
+///
+/// Checks in order:
+/// 1. `AWS_DEFAULT_OUTPUT` environment variable
+/// 2. `output` setting in `~/.aws/config` for the specified profile
+fn resolve_output_from_env_or_config(profile: Option<&str>) -> Option<OutputFormat> {
+    // Check environment variable first.
+    if let Ok(env_output) = std::env::var("AWS_DEFAULT_OUTPUT")
+        && let Ok(format) = env_output.parse::<OutputFormat>()
+    {
+        debug!(output = %env_output, "output format from AWS_DEFAULT_OUTPUT");
+        return Some(format);
+    }
+
+    // Fall back to config file.
+    let config_path = dirs::home_dir()?.join(".aws").join("config");
+    let content = std::fs::read_to_string(config_path).ok()?;
+
+    let profile_name = profile.unwrap_or("default");
+    let section_header = if profile_name == "default" {
+        "[default]".to_string()
+    } else {
+        format!("[profile {profile_name}]")
+    };
+
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case(&section_header) {
+            in_section = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if in_section {
+                break;
+            }
+            continue;
+        }
+        if in_section
+            && let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == "output"
+            && let Ok(format) = value.trim().parse::<OutputFormat>()
+        {
+            debug!(output = %value.trim(), profile = profile_name, "output format from config file");
+            return Some(format);
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

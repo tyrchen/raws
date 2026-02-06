@@ -297,4 +297,137 @@ mod tests {
     fn test_should_format_string_cell() {
         assert_eq!(value_to_text_cell(&json!("hello")), "hello");
     }
+
+    // ========================================================================
+    // awscli parity: multi-key objects with list values
+    // ========================================================================
+
+    #[test]
+    fn test_should_format_empty_object_as_nothing() {
+        // awscli: empty dict produces no output in text mode
+        assert_eq!(format_text(&json!({})), "");
+    }
+
+    #[test]
+    fn test_should_format_single_key_string_value() {
+        // Single key with scalar value (not a list) should produce tab-sep
+        let value = json!({"Account": "123456789012"});
+        let result = format_text(&value);
+        assert_eq!(result, "123456789012\n");
+    }
+
+    #[test]
+    fn test_should_format_empty_string_in_text() {
+        let result = format_text(&json!(""));
+        assert_eq!(result, "\n");
+    }
+
+    #[test]
+    fn test_should_format_iam_list_users_text_field_count() {
+        // Ported from awscli test_text_output.py: verify all 5 fields are present
+        let value = json!({
+            "Users": [
+                {
+                    "UserName": "testuser-50",
+                    "Path": "/",
+                    "CreateDate": "2013-02-12T19:08:52Z",
+                    "UserId": "EXAMPLEUSERID",
+                    "Arn": "arn:aws:iam::12345:user/testuser1"
+                }
+            ]
+        });
+        let result = format_text(&value);
+        let line = result.lines().next().unwrap();
+        let parts: Vec<&str> = line.split('\t').collect();
+        // LABEL + 5 fields = 6 tab-separated parts
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[0], "USERS");
+    }
+
+    #[test]
+    fn test_should_format_multiple_users_text() {
+        // Each user becomes a separate LABEL line
+        let value = json!({
+            "Users": [
+                {"UserName": "alice", "UserId": "A1"},
+                {"UserName": "bob", "UserId": "B2"}
+            ]
+        });
+        let result = format_text(&value);
+        let lines: Vec<&str> = result.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("USERS\t"));
+        assert!(lines[0].contains("alice"));
+        assert!(lines[1].starts_with("USERS\t"));
+        assert!(lines[1].contains("bob"));
+    }
+
+    #[test]
+    fn test_should_format_unicode_in_text_value() {
+        // awscli test_unicode_text: unicode chars pass through
+        let result = format_text(&json!("\u{2713}"));
+        assert_eq!(result, "\u{2713}\n");
+    }
+
+    #[test]
+    fn test_should_format_zero_integer() {
+        // Zero is falsy but should still be printed (awscli parity)
+        let result = format_text(&json!(0));
+        assert_eq!(result, "0\n");
+    }
+
+    #[test]
+    fn test_should_format_negative_number() {
+        let result = format_text(&json!(-42));
+        assert_eq!(result, "-42\n");
+    }
+
+    #[test]
+    fn test_should_format_single_item_list_with_label() {
+        // Single key with list of scalars: each gets its own labeled line
+        let value = json!({"Ids": ["id-001"]});
+        let result = format_text(&value);
+        assert_eq!(result, "IDS\tid-001\n");
+    }
+
+    #[test]
+    fn test_should_format_nested_object_as_json_in_cell() {
+        // Nested objects within a cell should be serialized as JSON
+        let nested = json!({"key": "val"});
+        let cell = value_to_text_cell(&nested);
+        // Should be valid JSON
+        let parsed: Value = serde_json::from_str(&cell).unwrap();
+        assert_eq!(parsed["key"], "val");
+    }
+
+    #[test]
+    fn test_should_format_empty_array_cell() {
+        assert_eq!(value_to_text_cell(&json!([])), "[]");
+    }
+
+    #[test]
+    fn test_should_format_null_within_object_row() {
+        // Null values in object fields should appear as "None"
+        let value = json!({
+            "Items": [
+                {"Name": "test", "Value": null}
+            ]
+        });
+        let result = format_text(&value);
+        assert!(result.contains("None"));
+        assert!(result.contains("test"));
+    }
+
+    #[test]
+    fn test_should_format_boolean_within_object_row() {
+        let value = json!({
+            "Features": [
+                {"Name": "feat1", "Enabled": true},
+                {"Name": "feat2", "Enabled": false}
+            ]
+        });
+        let result = format_text(&value);
+        assert!(result.contains("True"));
+        assert!(result.contains("False"));
+    }
 }

@@ -246,6 +246,76 @@ mod tests {
     }
 
     // ========================================================================
+    // awscli parity: JMESPath multi-select and function queries
+    // ========================================================================
+
+    #[test]
+    fn test_should_apply_jmespath_multi_select_list() {
+        // awscli: --query '[Account, UserId]' returns an array
+        let value = json!({"Account": "123456", "UserId": "AIDA", "Arn": "arn:aws"});
+        let result = fmt(&value, "json", Some("[Account, UserId]"));
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed, json!(["123456", "AIDA"]));
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_multi_select_hash() {
+        // awscli: --query '{id: Account, user: UserId}'
+        let value = json!({"Account": "123456", "UserId": "AIDA", "Arn": "arn:aws"});
+        let result = fmt(&value, "json", Some("{id: Account, user: UserId}"));
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["id"], "123456");
+        assert_eq!(parsed["user"], "AIDA");
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_sort_by_function() {
+        let value = json!({
+            "Items": [
+                {"Name": "charlie", "Id": 3},
+                {"Name": "alice", "Id": 1},
+                {"Name": "bob", "Id": 2}
+            ]
+        });
+        let result = fmt(&value, "json", Some("sort_by(Items, &Name)"));
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        let names: Vec<&str> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["Name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["alice", "bob", "charlie"]);
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_contains_filter() {
+        let value = json!({
+            "Tags": [
+                {"Key": "Name", "Value": "web-server"},
+                {"Key": "Env", "Value": "prod"},
+                {"Key": "Team", "Value": "platform"}
+            ]
+        });
+        let result = fmt(&value, "json", Some("Tags[?contains(Key, 'Name')].Value"));
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed, json!(["web-server"]));
+    }
+
+    #[test]
+    fn test_should_apply_jmespath_length_with_pipe() {
+        let value = json!({
+            "Items": [
+                {"Id": 1},
+                {"Id": 2},
+                {"Id": 3}
+            ]
+        });
+        let result = fmt(&value, "json", Some("Items | length(@)"));
+        assert_eq!(result.trim(), "3");
+    }
+
+    // ========================================================================
     // awscli parity: empty response handling across formats
     // ========================================================================
 

@@ -10,8 +10,9 @@
 //! individual accessor fields to structured JSON for better output fidelity.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
-use heck::{ToKebabCase, ToSnakeCase};
+use heck::{ToKebabCase, ToSnakeCase, ToUpperCamelCase};
 
 use crate::emitter::CodeEmitter;
 use crate::model::{MemberRef, ParsedService, Shape};
@@ -43,6 +44,93 @@ fn member_to_cli_flag(member_name: &str) -> String {
 /// Convert a member name from `PascalCase` to `snake_case` for Rust variable usage.
 fn member_to_var_name(member_name: &str) -> String {
     fix_snake_case(&member_name.to_snake_case())
+}
+
+/// Convert a botocore `PascalCase` shape name to the SDK's Rust type name.
+///
+/// The AWS SDK normalizes abbreviations like `SSE` -> `Sse`, `EBS` -> `Ebs`,
+/// `VPC` -> `Vpc` by round-tripping through `snake_case` -> `UpperCamelCase`.
+/// This matches `heck::ToUpperCamelCase` behavior.
+fn shape_to_sdk_type(shape_name: &str) -> String {
+    shape_name.to_upper_camel_case()
+}
+
+/// Scan the installed AWS SDK crate to find types whose `build()` returns `Result`.
+///
+/// The AWS SDK builders inconsistently return `T` or `Result<T, BuildError>`.
+/// This function scans the crate source in `~/.cargo/registry/` to determine
+/// which types need `?` when calling `build()`.
+fn scan_sdk_result_types(sdk_crate_id: &str) -> HashSet<String> {
+    let mut result_types = HashSet::new();
+    let Some(types_dir) = find_sdk_types_dir(sdk_crate_id) else {
+        return result_types;
+    };
+
+    let Ok(entries) = std::fs::read_dir(&types_dir) else {
+        return result_types;
+    };
+
+    for entry in entries.filter_map(std::result::Result::ok) {
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if !fname_str.starts_with('_') || !fname_str.ends_with(".rs") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if !content.contains("fn build(self) -> ::std::result::Result") {
+            continue;
+        }
+        // Extract the type name from `pub struct Foo` or `pub enum Foo`
+        for line in content.lines() {
+            let trimmed = line.trim();
+            let type_name = trimmed
+                .strip_prefix("pub struct ")
+                .or_else(|| trimmed.strip_prefix("pub enum "))
+                .and_then(|rest| {
+                    rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                });
+            if let Some(name) = type_name {
+                result_types.insert(name.to_string());
+                break;
+            }
+        }
+    }
+
+    result_types
+}
+
+/// Find the `src/types/` directory for an installed AWS SDK crate.
+fn find_sdk_types_dir(sdk_crate_id: &str) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let registry_src = home.join(".cargo/registry/src");
+    let Ok(index_dirs) = std::fs::read_dir(&registry_src) else {
+        return None;
+    };
+
+    let crate_prefix = format!("aws-sdk-{sdk_crate_id}-");
+    let mut best_path: Option<PathBuf> = None;
+    let mut best_version = String::new();
+
+    for index_dir in index_dirs.filter_map(std::result::Result::ok) {
+        let Ok(crates) = std::fs::read_dir(index_dir.path()) else {
+            continue;
+        };
+        for crate_entry in crates.filter_map(std::result::Result::ok) {
+            let name = crate_entry.file_name();
+            let name_str = name.to_string_lossy();
+            if let Some(version) = name_str.strip_prefix(&crate_prefix)
+                && version > best_version.as_str()
+            {
+                best_version = version.to_string();
+                best_path = Some(crate_entry.path().join("src/types"));
+            }
+        }
+    }
+
+    best_path.filter(|p| p.is_dir())
 }
 
 /// SDK accessor names that differ from the `snake_case` member name.
@@ -324,6 +412,8 @@ struct OperationArg {
     is_enum_list: bool,
     /// Whether this string list needs `Option<String>` items (SDK expects nullable items).
     is_nullable_string_list: bool,
+    /// Botocore shape name for `Json` type args (needed for deserialization codegen).
+    shape_name: Option<String>,
 }
 
 /// Collect the CLI arguments for an operation from its input shape.
@@ -390,6 +480,12 @@ fn collect_operation_args(service: &ParsedService, op_name: &str) -> Vec<Operati
                     .iter()
                     .any(|(svc, param)| *svc == service.cli_name && *param == var_name);
 
+            let shape_name = if arg_type == CliArgType::Json {
+                Some(member_ref.shape.clone())
+            } else {
+                None
+            };
+
             OperationArg {
                 cli_name: member_to_cli_flag(name),
                 var_name,
@@ -398,6 +494,7 @@ fn collect_operation_args(service: &ParsedService, op_name: &str) -> Vec<Operati
                 doc,
                 is_enum_list,
                 is_nullable_string_list,
+                shape_name,
             }
         })
         .collect();
@@ -428,9 +525,10 @@ const NULLABLE_LIST_ITEM_SHAPES: &[&str] = &[
 /// generates as enum types (implicit unions). These shapes have only optional
 /// members where exactly one should be set at a time.
 const IMPLICIT_UNION_SHAPES: &[&str] = &[
+    "AttributeValue",       // dynamodb
     "DataSourceParameters", // quicksight
-    "TypedAttributeValue",  // clouddirectory
     "DatastoreStorage",     // iotanalytics
+    "TypedAttributeValue",  // clouddirectory
 ];
 
 /// Union types are generated as Rust enums in the SDK and do not have
@@ -690,6 +788,798 @@ fn has_pagination(service: &ParsedService, op_name: &str) -> bool {
         .is_some_and(|p| p.input_token.is_some() && p.output_token.is_some())
 }
 
+/// Maximum depth for recursive shape deserialization to avoid infinite loops.
+const MAX_DESER_DEPTH: usize = 8;
+
+/// Collect all unique shapes transitively referenced by `CliArgType::Json` arguments
+/// in a service. Returns shape names in a deterministic sorted order.
+fn collect_deserialize_shapes(service: &ParsedService) -> Vec<String> {
+    let mut needed: HashSet<String> = HashSet::new();
+    let shapes = &service.model.shapes;
+
+    // Gather top-level shapes from all operations' Json args.
+    for op_name in service.model.operations.keys() {
+        let args = collect_operation_args(service, op_name);
+        for arg in &args {
+            if arg.arg_type == CliArgType::Json
+                && let Some(ref sn) = arg.shape_name
+            {
+                collect_shape_tree(shapes, sn, &mut needed, 0);
+            }
+        }
+    }
+
+    let mut result: Vec<String> = needed.into_iter().collect();
+    result.sort();
+    result
+}
+
+/// Recursively collect a shape and all child shapes it references.
+fn collect_shape_tree(
+    shapes: &HashMap<String, Shape>,
+    shape_name: &str,
+    needed: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth > MAX_DESER_DEPTH || !needed.insert(shape_name.to_string()) {
+        return;
+    }
+    let Some(shape) = shapes.get(shape_name) else {
+        return;
+    };
+    // Skip empty structures - the SDK may not export types with no members.
+    if shape.shape_type == "structure" && shape.members.is_empty() {
+        needed.remove(shape_name);
+        return;
+    }
+    match shape.shape_type.as_str() {
+        "structure" => {
+            for mref in shape.members.values() {
+                let child_type = resolve_shape_type(shapes, &mref.shape);
+                match child_type {
+                    "structure" | "list" | "map" => {
+                        collect_shape_tree(shapes, &mref.shape, needed, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "list" => {
+            if let Some(ref member) = shape.member {
+                let item_type = resolve_shape_type(shapes, &member.shape);
+                match item_type {
+                    "structure" | "list" | "map" => {
+                        collect_shape_tree(shapes, &member.shape, needed, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "map" => {
+            if let Some(ref val) = shape.value {
+                let val_type = resolve_shape_type(shapes, &val.shape);
+                match val_type {
+                    "structure" | "list" | "map" => {
+                        collect_shape_tree(shapes, &val.shape, needed, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Generate all `deserialize_*` functions for the shapes used by Json args in a service.
+fn generate_deserialize_functions(
+    e: &mut CodeEmitter,
+    service: &ParsedService,
+    deser_shapes: &[String],
+) {
+    let shapes = &service.model.shapes;
+    let sdk_crate = sdk_crate_name(&service.sdk_crate_id);
+
+    // Scan installed SDK crate to determine which types have build() -> Result.
+    let result_types = scan_sdk_result_types(&service.sdk_crate_id);
+
+    for shape_name in deser_shapes {
+        let Some(shape) = shapes.get(shape_name) else {
+            continue;
+        };
+        let fn_name = format!("deserialize_{}", member_to_var_name(shape_name));
+        match shape.shape_type.as_str() {
+            "structure" => {
+                generate_struct_deserializer(
+                    e,
+                    shapes,
+                    shape_name,
+                    shape,
+                    &sdk_crate,
+                    &fn_name,
+                    &result_types,
+                );
+            }
+            "list" => {
+                generate_list_deserializer(e, shapes, shape_name, shape, &sdk_crate, &fn_name);
+            }
+            "map" => {
+                generate_map_deserializer(e, shapes, shape_name, shape, &sdk_crate, &fn_name);
+            }
+            _ => {}
+        }
+        e.blank();
+    }
+}
+
+/// Generate a deserializer function for a structure shape.
+fn generate_struct_deserializer(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    shape_name: &str,
+    shape: &Shape,
+    sdk_crate: &str,
+    fn_name: &str,
+    result_types: &HashSet<String>,
+) {
+    let sdk_type_name = shape_to_sdk_type(shape_name);
+    let sdk_type = format!("{sdk_crate}::types::{sdk_type_name}");
+
+    // Union types need special handling - detect which variant is present.
+    if is_union_shape(shapes, shape_name) {
+        generate_union_deserializer(e, shapes, shape_name, shape, sdk_crate, fn_name);
+        return;
+    }
+
+    // Determine if build() returns Result by checking the installed SDK source.
+    let build_returns_result = result_types.contains(&sdk_type_name);
+
+    e.block(
+        &format!("fn {fn_name}(val: &serde_json::Value) -> Result<{sdk_type}>"),
+        |e| {
+            e.line("let obj = val.as_object()");
+            e.line(&format!(
+                "    .ok_or_else(|| anyhow::anyhow!(\"expected object for {shape_name}\"))?;"
+            ));
+            e.line(&format!("let mut builder = {sdk_type}::builder();"));
+
+            let mut members: Vec<(&String, &MemberRef)> = shape.members.iter().collect();
+            members.sort_by_key(|(name, _)| (*name).clone());
+
+            for (name, mref) in &members {
+                if mref.deprecated {
+                    continue;
+                }
+                let var = member_to_var_name(name);
+                let raw_var = member_to_var_name(name).replace("r#", "");
+                let resolved = resolve_shape_type(shapes, &mref.shape);
+                let is_enum = shapes
+                    .get(&mref.shape)
+                    .is_some_and(|s| s.enum_values.is_some() && s.shape_type == "string");
+
+                e.block(&format!("if let Some(v) = obj.get(\"{name}\")"), |e| {
+                    emit_value_to_builder(
+                        e,
+                        shapes,
+                        &mref.shape,
+                        resolved,
+                        is_enum,
+                        &var,
+                        &raw_var,
+                        sdk_crate,
+                    );
+                });
+            }
+
+            // SDK builders return either `T` or `Result<T, BuildError>` depending
+            // on whether the type has required fields. We check the actual SDK source.
+            if build_returns_result {
+                e.line("Ok(builder.build()?)");
+            } else {
+                e.line("Ok(builder.build())");
+            }
+        },
+    );
+}
+
+/// Emit code to extract a value from JSON and pass it to a builder via `set_*`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn emit_value_to_builder(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    shape_name: &str,
+    resolved_type: &str,
+    is_enum: bool,
+    var: &str,
+    raw_var: &str,
+    _sdk_crate: &str,
+) {
+    match resolved_type {
+        "string" if is_enum => {
+            e.line(&format!(
+                "builder = builder.set_{raw_var}(Some(v.as_str()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected string for {var}\"))?\
+                    .into()));"
+            ));
+        }
+        "string" => {
+            e.line(&format!(
+                "builder = builder.set_{raw_var}(Some(v.as_str()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected string for {var}\"))?\
+                    .to_string()));"
+            ));
+        }
+        "integer" => {
+            emit_numeric_to_builder(e, raw_var, var, "i64", "as i32");
+        }
+        "long" => {
+            emit_numeric_to_builder(e, raw_var, var, "i64", "");
+        }
+        "float" => {
+            emit_numeric_to_builder(e, raw_var, var, "f64", "as f32");
+        }
+        "double" => {
+            emit_numeric_to_builder(e, raw_var, var, "f64", "");
+        }
+        "boolean" => {
+            e.line("let b = if let Some(b) = v.as_bool() { b }");
+            e.line(&format!(
+                "    else if let Some(s) = v.as_str() {{ s.parse::<bool>()\
+                    .context(\"expected boolean for {var}\")? }}"
+            ));
+            e.line(&format!(
+                "    else {{ anyhow::bail!(\"expected boolean for {var}\"); }};"
+            ));
+            e.line(&format!("builder = builder.set_{raw_var}(Some(b));"));
+        }
+        "timestamp" => {
+            e.line(&format!(
+                "let ts_str = v.as_str()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected string for timestamp {var}\"))?;"
+            ));
+            e.line(&format!(
+                "let ts = aws_smithy_types::DateTime::from_str(ts_str, \
+                    aws_smithy_types::date_time::Format::DateTime)\
+                    .or_else(|_| aws_smithy_types::DateTime::from_str(ts_str, \
+                    aws_smithy_types::date_time::Format::EpochSeconds))\
+                    .context(\"invalid timestamp for {var}\")?;"
+            ));
+            e.line(&format!("builder = builder.set_{raw_var}(Some(ts));"));
+        }
+        "blob" => {
+            e.line(&format!(
+                "let blob_str = v.as_str()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected base64 string for blob {var}\"))?;"
+            ));
+            e.line("use base64::Engine;");
+            e.line(
+                "let blob_bytes = base64::engine::general_purpose::STANDARD.decode(blob_str)\
+                    .context(\"invalid base64 for blob\")?;",
+            );
+            e.line(&format!(
+                "builder = builder.set_{raw_var}(Some(aws_smithy_types::Blob::new(blob_bytes)));"
+            ));
+        }
+        "structure" => {
+            if is_union_shape(shapes, shape_name) {
+                // Union types: deserialize then wrap in Some
+                let deser_fn = format!("deserialize_{}", member_to_var_name(shape_name));
+                e.line(&format!(
+                    "builder = builder.set_{raw_var}(Some({deser_fn}(v)?));"
+                ));
+            } else {
+                let deser_fn = format!("deserialize_{}", member_to_var_name(shape_name));
+                e.line(&format!(
+                    "builder = builder.set_{raw_var}(Some({deser_fn}(v)?));"
+                ));
+            }
+        }
+        "list" => {
+            let item_shape = shapes
+                .get(shape_name)
+                .and_then(|s| s.member.as_ref())
+                .map(|m| m.shape.as_str());
+            let item_type = item_shape.map_or("string", |s| resolve_shape_type(shapes, s));
+
+            e.line("let arr = v.as_array()");
+            e.line(&format!(
+                "    .ok_or_else(|| anyhow::anyhow!(\"expected array for {var}\"))?;"
+            ));
+
+            if item_type == "structure" || item_type == "list" || item_type == "map" {
+                if let Some(is) = item_shape {
+                    let item_deser = format!("deserialize_{}", member_to_var_name(is));
+                    e.line(&format!(
+                        "let items: Vec<_> = arr.iter().map(|item| {item_deser}(item)).collect::<Result<Vec<_>>>()?;"
+                    ));
+                }
+            } else {
+                emit_scalar_list_deser(e, item_type, item_shape, shapes);
+            }
+            e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
+        }
+        "map" => {
+            let map_shape = shapes.get(shape_name);
+            let key_shape = map_shape.and_then(|s| s.key.as_ref());
+            let val_shape = map_shape
+                .and_then(|s| s.value.as_ref())
+                .map(|v| v.shape.as_str());
+            let val_type = val_shape.map_or("string", |s| resolve_shape_type(shapes, s));
+
+            // Check if the map key is an enum type
+            let key_is_enum = key_shape.is_some_and(|kr| {
+                shapes
+                    .get(&kr.shape)
+                    .is_some_and(|s| s.enum_values.is_some() && s.shape_type == "string")
+            });
+            let key_expr = if key_is_enum {
+                "k.as_str().into()".to_string()
+            } else {
+                "k.clone()".to_string()
+            };
+
+            if val_type == "structure" || val_type == "list" || val_type == "map" {
+                if let Some(vs) = val_shape {
+                    let val_deser = format!("deserialize_{}", member_to_var_name(vs));
+                    e.line("let obj_map = v.as_object()");
+                    e.line(&format!(
+                        "    .ok_or_else(|| anyhow::anyhow!(\"expected object for map {var}\"))?;"
+                    ));
+                    e.line("let mut map = std::collections::HashMap::new();");
+                    e.block("for (k, v) in obj_map", |e| {
+                        e.line(&format!("map.insert({key_expr}, {val_deser}(v)?);"));
+                    });
+                    e.line(&format!("builder = builder.set_{raw_var}(Some(map));"));
+                }
+            } else {
+                // Map with scalar values
+                let deser_fn = format!("deserialize_{}", member_to_var_name(shape_name));
+                e.line(&format!(
+                    "builder = builder.set_{raw_var}(Some({deser_fn}(v)?));"
+                ));
+            }
+        }
+        _ => {
+            // Unknown type: pass as string
+            e.line(&format!(
+                "builder = builder.set_{raw_var}(v.as_str().map(|s| s.to_string()));"
+            ));
+        }
+    }
+}
+
+/// Emit code to deserialize a numeric value with shorthand coercion.
+fn emit_numeric_to_builder(
+    e: &mut CodeEmitter,
+    raw_var: &str,
+    var: &str,
+    json_type: &str,
+    cast: &str,
+) {
+    let as_method = if json_type == "i64" {
+        "as_i64"
+    } else {
+        "as_f64"
+    };
+    let cast_expr = if cast.is_empty() {
+        String::new()
+    } else {
+        format!(" {cast}")
+    };
+    e.line(&format!(
+        "let n = if let Some(n) = v.{as_method}() {{ n{cast_expr} }}"
+    ));
+    e.line(&format!(
+        "    else if let Some(s) = v.as_str() {{ s.parse().context(\"expected number for {var}\")? }}"
+    ));
+    e.line(&format!(
+        "    else {{ anyhow::bail!(\"expected number for {var}\"); }};"
+    ));
+    e.line(&format!("builder = builder.set_{raw_var}(Some(n));"));
+}
+
+/// Emit scalar list deserialization (list of strings, ints, etc.).
+fn emit_scalar_list_deser(
+    e: &mut CodeEmitter,
+    item_type: &str,
+    item_shape: Option<&str>,
+    shapes: &HashMap<String, Shape>,
+) {
+    let is_enum = item_shape.is_some_and(|s| {
+        shapes
+            .get(s)
+            .is_some_and(|sh| sh.enum_values.is_some() && sh.shape_type == "string")
+    });
+
+    match item_type {
+        "string" if is_enum => {
+            e.line("let items: Vec<_> = arr.iter().map(|item| {");
+            e.line("    item.as_str().map(|s| s.into()).ok_or_else(|| anyhow::anyhow!(\"expected string in list\"))");
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        "string" => {
+            e.line("let items: Vec<String> = arr.iter().map(|item| {");
+            e.line(
+                "    item.as_str().map(|s| s.to_string()).ok_or_else(|| anyhow::anyhow!(\"expected string in list\"))",
+            );
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        "integer" => {
+            e.line("let items: Vec<i32> = arr.iter().map(|item| {");
+            e.line("    if let Some(n) = item.as_i64() { Ok(n as i32) }");
+            e.line("    else if let Some(s) = item.as_str() { s.parse::<i32>().context(\"expected integer in list\") }");
+            e.line("    else { anyhow::bail!(\"expected integer in list\") }");
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        "long" => {
+            e.line("let items: Vec<i64> = arr.iter().map(|item| {");
+            e.line("    if let Some(n) = item.as_i64() { Ok(n) }");
+            e.line("    else if let Some(s) = item.as_str() { s.parse::<i64>().context(\"expected long in list\") }");
+            e.line("    else { anyhow::bail!(\"expected long in list\") }");
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        "float" => {
+            e.line("let items: Vec<f32> = arr.iter().map(|item| {");
+            e.line("    if let Some(n) = item.as_f64() { Ok(n as f32) }");
+            e.line("    else if let Some(s) = item.as_str() { s.parse::<f32>().context(\"expected float in list\") }");
+            e.line("    else { anyhow::bail!(\"expected float in list\") }");
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        "double" => {
+            e.line("let items: Vec<f64> = arr.iter().map(|item| {");
+            e.line("    if let Some(n) = item.as_f64() { Ok(n) }");
+            e.line("    else if let Some(s) = item.as_str() { s.parse::<f64>().context(\"expected double in list\") }");
+            e.line("    else { anyhow::bail!(\"expected double in list\") }");
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        "boolean" => {
+            e.line("let items: Vec<bool> = arr.iter().map(|item| {");
+            e.line("    if let Some(b) = item.as_bool() { Ok(b) }");
+            e.line("    else if let Some(s) = item.as_str() { s.parse::<bool>().context(\"expected boolean in list\") }");
+            e.line("    else { anyhow::bail!(\"expected boolean in list\") }");
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+        _ => {
+            // Default fallback for unknown types - treat as string list
+            e.line("let items: Vec<String> = arr.iter().map(|item| {");
+            e.line(
+                "    item.as_str().map(|s| s.to_string()).ok_or_else(|| anyhow::anyhow!(\"expected string in list\"))",
+            );
+            e.line("}).collect::<Result<Vec<_>>>()?;");
+        }
+    }
+}
+
+/// Generate a deserializer for a union (tagged enum) shape.
+fn generate_union_deserializer(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    shape_name: &str,
+    shape: &Shape,
+    sdk_crate: &str,
+    fn_name: &str,
+) {
+    let sdk_type_name = shape_to_sdk_type(shape_name);
+    let sdk_type = format!("{sdk_crate}::types::{sdk_type_name}");
+
+    e.block(
+        &format!("fn {fn_name}(val: &serde_json::Value) -> Result<{sdk_type}>"),
+        |e| {
+            e.line("let obj = val.as_object()");
+            e.line(&format!(
+                "    .ok_or_else(|| anyhow::anyhow!(\"expected object for {shape_name}\"))?;"
+            ));
+
+            let mut members: Vec<(&String, &MemberRef)> = shape.members.iter().collect();
+            members.sort_by_key(|(name, _)| (*name).clone());
+
+            for (i, (name, mref)) in members.iter().enumerate() {
+                if mref.deprecated {
+                    continue;
+                }
+                let resolved = resolve_shape_type(shapes, &mref.shape);
+                let variant = escape_keyword(name);
+
+                let cond = if i == 0 {
+                    format!("if let Some(v) = obj.get(\"{name}\")")
+                } else {
+                    format!("else if let Some(v) = obj.get(\"{name}\")")
+                };
+                e.block(&cond, |e| {
+                    match resolved {
+                        "string" => {
+                            e.line(&format!(
+                                "return Ok({sdk_type}::{variant}(v.as_str()\
+                                    .ok_or_else(|| anyhow::anyhow!(\"expected string for {name}\"))?\
+                                    .to_string()));"
+                            ));
+                        }
+                        "integer" => {
+                            e.line(&format!(
+                                "return Ok({sdk_type}::{variant}(v.as_i64()\
+                                    .ok_or_else(|| anyhow::anyhow!(\"expected integer for {name}\"))? as i32));"
+                            ));
+                        }
+                        "long" => {
+                            e.line(&format!(
+                                "return Ok({sdk_type}::{variant}(v.as_i64()\
+                                    .ok_or_else(|| anyhow::anyhow!(\"expected long for {name}\"))?));"
+                            ));
+                        }
+                        "boolean" => {
+                            e.line(&format!(
+                                "return Ok({sdk_type}::{variant}(v.as_bool()\
+                                    .ok_or_else(|| anyhow::anyhow!(\"expected boolean for {name}\"))?));"
+                            ));
+                        }
+                        "structure" => {
+                            let deser_fn = format!("deserialize_{}", member_to_var_name(&mref.shape));
+                            e.line(&format!(
+                                "return Ok({sdk_type}::{variant}({deser_fn}(v)?));"
+                            ));
+                        }
+                        "list" => {
+                            // For list variants, we'd need the inner item deserializer
+                            // Fall back to debug warning for complex union variants
+                            e.line(&format!(
+                                "debug!(\"union variant {name} with list type not fully supported\");"
+                            ));
+                            e.line(&format!(
+                                "return Ok({sdk_type}::Unknown);"
+                            ));
+                        }
+                        &_ => {
+                            // Default fallback for unknown types - try string
+                            e.line(&format!(
+                                "return Ok({sdk_type}::{variant}(v.as_str()\
+                                    .ok_or_else(|| anyhow::anyhow!(\"expected string for {name}\"))?\
+                                    .to_string()));"
+                            ));
+                        }
+                    }
+                });
+            }
+
+            e.line(&format!(
+                "anyhow::bail!(\"no matching variant found for {shape_name}\");"
+            ));
+        },
+    );
+}
+
+/// Generate a deserializer function for a list shape.
+fn generate_list_deserializer(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    _shape_name: &str,
+    shape: &Shape,
+    sdk_crate: &str,
+    fn_name: &str,
+) {
+    let Some(ref member) = shape.member else {
+        return;
+    };
+    let item_type = resolve_shape_type(shapes, &member.shape);
+
+    // Determine the Rust return type
+    let rust_item_type = match item_type {
+        "structure" => format!("{sdk_crate}::types::{}", shape_to_sdk_type(&member.shape)),
+        "string" => {
+            if shapes
+                .get(&member.shape)
+                .is_some_and(|s| s.enum_values.is_some())
+            {
+                format!("{sdk_crate}::types::{}", shape_to_sdk_type(&member.shape))
+            } else {
+                "String".to_string()
+            }
+        }
+        "integer" => "i32".to_string(),
+        "long" => "i64".to_string(),
+        "float" => "f32".to_string(),
+        "double" => "f64".to_string(),
+        "boolean" => "bool".to_string(),
+        _ => "String".to_string(),
+    };
+
+    e.block(
+        &format!("fn {fn_name}(val: &serde_json::Value) -> Result<Vec<{rust_item_type}>>"),
+        |e| {
+            e.line("let arr = val.as_array()");
+            e.line("    .ok_or_else(|| anyhow::anyhow!(\"expected array\"))?;");
+
+            if item_type == "structure" {
+                let item_deser = format!("deserialize_{}", member_to_var_name(&member.shape));
+                e.line(&format!(
+                    "arr.iter().map(|item| {item_deser}(item)).collect::<Result<Vec<_>>>()"
+                ));
+            } else {
+                emit_scalar_list_deser(e, item_type, Some(&member.shape), shapes);
+                e.line("Ok(items)");
+            }
+        },
+    );
+}
+
+/// Generate a deserializer function for a map shape.
+fn generate_map_deserializer(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    _shape_name: &str,
+    shape: &Shape,
+    sdk_crate: &str,
+    fn_name: &str,
+) {
+    let Some(ref val_ref) = shape.value else {
+        return;
+    };
+    let key_ref = shape.key.as_ref();
+    let val_type = resolve_shape_type(shapes, &val_ref.shape);
+
+    // Determine key type - might be an enum
+    let key_is_enum = key_ref.is_some_and(|kr| {
+        shapes
+            .get(&kr.shape)
+            .is_some_and(|s| s.enum_values.is_some() && s.shape_type == "string")
+    });
+    let rust_key_type = if key_is_enum {
+        let key_shape = &key_ref.unwrap().shape;
+        format!("{sdk_crate}::types::{}", shape_to_sdk_type(key_shape))
+    } else {
+        "String".to_string()
+    };
+
+    // Determine value type
+    let rust_val_type = map_value_rust_type(shapes, &val_ref.shape, val_type, sdk_crate);
+
+    e.block(
+        &format!(
+            "fn {fn_name}(val: &serde_json::Value) -> Result<std::collections::HashMap<{rust_key_type}, {rust_val_type}>>"
+        ),
+        |e| {
+            e.line("let obj = val.as_object()");
+            e.line("    .ok_or_else(|| anyhow::anyhow!(\"expected object for map\"))?;");
+            e.line("let mut map = std::collections::HashMap::new();");
+
+            e.block("for (k, v) in obj", |e| {
+                // Key conversion
+                let key_expr = if key_is_enum {
+                    "k.as_str().into()".to_string()
+                } else {
+                    "k.clone()".to_string()
+                };
+
+                // Value conversion
+                emit_map_value_insert(e, shapes, &val_ref.shape, val_type, sdk_crate, &key_expr);
+            });
+
+            e.line("Ok(map)");
+        },
+    );
+}
+
+/// Get the Rust type for a map value shape.
+fn map_value_rust_type(
+    shapes: &HashMap<String, Shape>,
+    shape_name: &str,
+    resolved_type: &str,
+    sdk_crate: &str,
+) -> String {
+    match resolved_type {
+        "structure" => format!("{sdk_crate}::types::{}", shape_to_sdk_type(shape_name)),
+        "string" => {
+            if shapes
+                .get(shape_name)
+                .is_some_and(|s| s.enum_values.is_some())
+            {
+                format!("{sdk_crate}::types::{}", shape_to_sdk_type(shape_name))
+            } else {
+                "String".to_string()
+            }
+        }
+        "integer" => "i32".to_string(),
+        "long" => "i64".to_string(),
+        "float" => "f32".to_string(),
+        "double" => "f64".to_string(),
+        "boolean" => "bool".to_string(),
+        "list" => {
+            if let Some(list_shape) = shapes.get(shape_name)
+                && let Some(ref member) = list_shape.member
+            {
+                let inner_type = resolve_shape_type(shapes, &member.shape);
+                let inner_rust = match inner_type {
+                    "structure" => {
+                        format!("{sdk_crate}::types::{}", shape_to_sdk_type(&member.shape))
+                    }
+                    "string" => {
+                        if shapes
+                            .get(&member.shape)
+                            .is_some_and(|s| s.enum_values.is_some())
+                        {
+                            format!("{sdk_crate}::types::{}", shape_to_sdk_type(&member.shape))
+                        } else {
+                            "String".to_string()
+                        }
+                    }
+                    "integer" => "i32".to_string(),
+                    "long" => "i64".to_string(),
+                    "float" => "f32".to_string(),
+                    "double" => "f64".to_string(),
+                    "boolean" => "bool".to_string(),
+                    _ => "String".to_string(),
+                };
+                return format!("Vec<{inner_rust}>");
+            }
+            "Vec<String>".to_string()
+        }
+        _ => "String".to_string(),
+    }
+}
+
+/// Emit the value insertion for a map entry.
+fn emit_map_value_insert(
+    e: &mut CodeEmitter,
+    shapes: &HashMap<String, Shape>,
+    val_shape_name: &str,
+    val_type: &str,
+    _sdk_crate: &str,
+    key_expr: &str,
+) {
+    match val_type {
+        "structure" => {
+            let val_deser = format!("deserialize_{}", member_to_var_name(val_shape_name));
+            e.line(&format!("map.insert({key_expr}, {val_deser}(v)?);"));
+        }
+        "string" => {
+            let is_enum = shapes
+                .get(val_shape_name)
+                .is_some_and(|s| s.enum_values.is_some());
+            if is_enum {
+                e.line(&format!(
+                    "map.insert({key_expr}, v.as_str()\
+                        .ok_or_else(|| anyhow::anyhow!(\"expected string value in map\"))?\
+                        .into());"
+                ));
+            } else {
+                e.line(&format!(
+                    "map.insert({key_expr}, v.as_str()\
+                        .ok_or_else(|| anyhow::anyhow!(\"expected string value in map\"))?\
+                        .to_string());"
+                ));
+            }
+        }
+        "integer" => {
+            e.line(&format!(
+                "map.insert({key_expr}, v.as_i64()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected integer value in map\"))? as i32);"
+            ));
+        }
+        "long" => {
+            e.line(&format!(
+                "map.insert({key_expr}, v.as_i64()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected long value in map\"))?);"
+            ));
+        }
+        "boolean" => {
+            e.line(&format!(
+                "map.insert({key_expr}, v.as_bool()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected boolean value in map\"))?);"
+            ));
+        }
+        "list" => {
+            // Map value is a list - need nested deserialization
+            let list_deser = format!("deserialize_{}", member_to_var_name(val_shape_name));
+            e.line(&format!("map.insert({key_expr}, {list_deser}(v)?);"));
+        }
+        _ => {
+            e.line(&format!(
+                "map.insert({key_expr}, v.as_str()\
+                    .ok_or_else(|| anyhow::anyhow!(\"expected string value in map\"))?\
+                    .to_string());"
+            ));
+        }
+    }
+}
+
 /// Generate the complete Rust module for a single service.
 pub fn generate_service_module(service: &ParsedService) -> String {
     let mut e = CodeEmitter::new();
@@ -701,7 +1591,7 @@ pub fn generate_service_module(service: &ParsedService) -> String {
     e.blank();
     e.line("use anyhow::{Context, Result};");
     e.line("use clap::{Command, Arg, ArgMatches, ArgAction};");
-    e.line("use raws_core::{AwsContext, IntoOpt, resolve_param_value};");
+    e.line("use raws_core::{AwsContext, IntoOpt, resolve_param_value, parse_input_value};");
     e.line("use tracing::debug;");
     e.blank();
 
@@ -726,6 +1616,12 @@ pub fn generate_service_module(service: &ParsedService) -> String {
     for (op_name, _op) in &operations {
         generate_operation_handler(&mut e, service, op_name);
         e.blank();
+    }
+
+    // Generate deserializer functions for complex input types (structures, lists, maps).
+    let deser_shapes = collect_deserialize_shapes(service);
+    if !deser_shapes.is_empty() {
+        generate_deserialize_functions(&mut e, service, &deser_shapes);
     }
 
     e.finish()
@@ -1562,33 +2458,49 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
         }
         CliArgType::Json => {
             // Complex type arguments (structures, maps, complex lists).
-            // AWS SDK types don't implement serde::Deserialize, so we accept
-            // the JSON string but log it. Full SDK forwarding to be added later.
-            // The file:// and fileb:// protocols are resolved so users can load JSON from files.
-            if arg.required {
-                e.line(&format!(
-                    "let _{var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
-                ));
-                e.line(&format!(
-                    "let _{var}_json = String::from_utf8(resolve_param_value(&_{var}_raw)?).context(\"--{flag} file is not valid UTF-8\")?;"
-                ));
-                e.line(&format!(
-                    "debug!(\"complex input for --{flag} accepted but not yet forwarded to SDK\");"
-                ));
+            // Parse as JSON or shorthand, then deserialize to SDK types via generated functions.
+            if let Some(ref shape_name) = arg.shape_name {
+                let deser_fn = format!("deserialize_{}", member_to_var_name(shape_name));
+                if arg.required {
+                    e.line(&format!(
+                        "let {var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                    ));
+                    e.line(&format!("let {var}_json = parse_input_value(&{var}_raw)?;"));
+                    e.line(&format!(
+                        "builder = builder.set_{raw_var}(Some({deser_fn}(&{var}_json)?));"
+                    ));
+                } else {
+                    e.block(
+                        &format!("if let Some({var}_raw) = matches.get_one::<String>(\"{flag}\")"),
+                        |e| {
+                            e.line(&format!("let {var}_json = parse_input_value({var}_raw)?;"));
+                            e.line(&format!(
+                                "builder = builder.set_{raw_var}(Some({deser_fn}(&{var}_json)?));"
+                            ));
+                        },
+                    );
+                }
             } else {
-                e.block(
-                    &format!(
-                        "if let Some(_{var}_raw) = matches.get_one::<String>(\"{flag}\")"
-                    ),
-                    |e| {
-                        e.line(&format!(
-                            "let _{var}_json = String::from_utf8(resolve_param_value(_{var}_raw)?).context(\"--{flag} file is not valid UTF-8\")?;"
-                        ));
-                        e.line(&format!(
-                            "debug!(\"complex input for --{flag} accepted but not yet forwarded to SDK\");"
-                        ));
-                    },
-                );
+                // No shape info available: accept but warn
+                if arg.required {
+                    e.line(&format!(
+                        "let _{var}_raw: String = matches.get_one::<String>(\"{flag}\").cloned().ok_or_else(|| anyhow::anyhow!(\"--{flag} is required\"))?;"
+                    ));
+                    e.line(&format!(
+                        "debug!(\"complex input for --{flag} accepted but shape info not available\");"
+                    ));
+                } else {
+                    e.block(
+                        &format!(
+                            "if let Some(_{var}_raw) = matches.get_one::<String>(\"{flag}\")"
+                        ),
+                        |e| {
+                            e.line(&format!(
+                                "debug!(\"complex input for --{flag} accepted but shape info not available\");"
+                            ));
+                        },
+                    );
+                }
             }
         }
     }
