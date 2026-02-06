@@ -1522,7 +1522,7 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             e.block(
                 &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
                 |e| {
-                    e.line("let items: Vec<i32> = values.map(|v| v.parse::<i32>().unwrap_or(0)).collect();");
+                    e.line("let items: Vec<i32> = values.map(|v| v.parse::<i32>().context(\"invalid integer\")).collect::<Result<Vec<_>>>()?;");
                     e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
                 },
             );
@@ -1531,7 +1531,7 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             e.block(
                 &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
                 |e| {
-                    e.line("let items: Vec<i64> = values.map(|v| v.parse::<i64>().unwrap_or(0)).collect();");
+                    e.line("let items: Vec<i64> = values.map(|v| v.parse::<i64>().context(\"invalid long integer\")).collect::<Result<Vec<_>>>()?;");
                     e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
                 },
             );
@@ -1540,7 +1540,7 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             e.block(
                 &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
                 |e| {
-                    e.line("let items: Vec<f32> = values.map(|v| v.parse::<f32>().unwrap_or(0.0)).collect();");
+                    e.line("let items: Vec<f32> = values.map(|v| v.parse::<f32>().context(\"invalid float\")).collect::<Result<Vec<_>>>()?;");
                     e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
                 },
             );
@@ -1549,7 +1549,7 @@ fn generate_arg_extraction(e: &mut CodeEmitter, arg: &OperationArg, service_cli_
             e.block(
                 &format!("if let Some(values) = matches.get_many::<String>(\"{flag}\")"),
                 |e| {
-                    e.line("let items: Vec<f64> = values.map(|v| v.parse::<f64>().unwrap_or(0.0)).collect();");
+                    e.line("let items: Vec<f64> = values.map(|v| v.parse::<f64>().context(\"invalid double\")).collect::<Result<Vec<_>>>()?;");
                     e.line(&format!("builder = builder.set_{raw_var}(Some(items));"));
                 },
             );
