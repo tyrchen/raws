@@ -1,0 +1,25 @@
+[package]
+name = "raws-codegen"
+description = "Code generator that produces CLI bindings from botocore service model JSON files"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "raws-codegen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+heck.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true

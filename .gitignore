@@ -1,3 +1,5 @@
 /target
 Cargo.lock
 .vscode
+codegen/models/
+crates/raws-cli/src/generated/

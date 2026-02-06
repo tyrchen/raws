@@ -1,0 +1,3 @@
+[submodule "vendors/aws-cli"]
+	path = vendors/aws-cli
+	url = https://github.com/aws/aws-cli

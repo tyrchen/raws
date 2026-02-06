@@ -11,7 +11,13 @@ release:
 	@git push origin master
 	@cargo release push --execute
 
+codegen:
+	@cargo run -p raws-codegen -- --models-dir codegen/models --output-dir crates/raws-cli/src/generated --services sts,iam,ec2
+
+codegen-all:
+	@cargo run -p raws-codegen -- --models-dir codegen/models --output-dir crates/raws-cli/src/generated
+
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build test release update-submodule
+.PHONY: build test release codegen codegen-all update-submodule
