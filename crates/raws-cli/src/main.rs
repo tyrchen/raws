@@ -38,7 +38,7 @@ fn main() -> ExitCode {
         .stack_size(MAIN_STACK_SIZE)
         .spawn(move || {
             rt.block_on(async {
-                match run().await {
+                match Box::pin(run()).await {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
                         if let Some(raws_err) = e.downcast_ref::<raws_core::RawsError>() {
@@ -165,7 +165,7 @@ async fn run() -> Result<()> {
     }
 
     // Try generated services.
-    if generated::dispatch(&ctx, subcommand_name, sub_matches).await? {
+    if Box::pin(generated::dispatch(&ctx, subcommand_name, sub_matches)).await? {
         return Ok(());
     }
 

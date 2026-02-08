@@ -275,12 +275,12 @@ mod tests {
     #[test]
     fn test_should_serialize_complex_values_in_cells() {
         let arr_cell = value_to_cell(&json!([1, 2]));
-        assert!(arr_cell.contains("1"));
-        assert!(arr_cell.contains("2"));
+        assert!(arr_cell.contains('1'));
+        assert!(arr_cell.contains('2'));
 
         let obj_cell = value_to_cell(&json!({"k": "v"}));
-        assert!(obj_cell.contains("k"));
-        assert!(obj_cell.contains("v"));
+        assert!(obj_cell.contains('k'));
+        assert!(obj_cell.contains('v'));
     }
 
     #[test]

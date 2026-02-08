@@ -147,7 +147,7 @@ mod tests {
     fn test_should_resolve_fileb_payload() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("binary.dat");
-        std::fs::write(&file_path, &[0x00, 0x01, 0x02]).unwrap();
+        std::fs::write(&file_path, [0x00, 0x01, 0x02]).unwrap();
 
         let input = format!("fileb://{}", file_path.display());
         let payload = resolve_param_value(&input).unwrap();

@@ -130,7 +130,7 @@ mod tests {
         assert!(code.contains("use std::io;"));
         assert!(code.contains("fn main() {"));
         assert!(code.contains("    println!(\"hello\");"));
-        assert!(code.contains("}"));
+        assert!(code.contains('}'));
     }
 
     #[test]

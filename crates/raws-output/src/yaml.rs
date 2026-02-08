@@ -86,12 +86,12 @@ mod tests {
 
     #[test]
     fn test_should_format_numeric_values() {
-        let value = json!({"Count": 42, "Score": 3.14});
+        let value = json!({"Count": 42, "Score": 1.23});
         let mut output = Vec::new();
         YamlFormatter.format(&value, &mut output).unwrap();
         let result = String::from_utf8(output).unwrap();
         assert!(result.contains("42"));
-        assert!(result.contains("3.14"));
+        assert!(result.contains("1.23"));
     }
 
     #[test]

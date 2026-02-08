@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn test_should_format_float() {
-        assert_eq!(format_text(&json!(3.14)), "3.14\n");
+        assert_eq!(format_text(&json!(1.23)), "1.23\n");
     }
 
     // ========================================================================

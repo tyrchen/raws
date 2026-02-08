@@ -99,8 +99,8 @@ mod tests {
     fn test_should_format_table_output() {
         let result = fmt(&json!([{"Name": "a"}, {"Name": "b"}]), "table", None);
         assert!(result.contains("Name"));
-        assert!(result.contains("a"));
-        assert!(result.contains("b"));
+        assert!(result.contains('a'));
+        assert!(result.contains('b'));
     }
 
     #[test]
@@ -141,8 +141,8 @@ mod tests {
             "text",
             Some("Items[*].Name"),
         );
-        assert!(result.contains("a"));
-        assert!(result.contains("b"));
+        assert!(result.contains('a'));
+        assert!(result.contains('b'));
     }
 
     #[test]
@@ -158,8 +158,8 @@ mod tests {
             "yaml",
             Some("Items[0].Name"),
         );
-        assert!(result.contains("a"));
-        assert!(!result.contains("b"));
+        assert!(result.contains('a'));
+        assert!(!result.contains('b'));
     }
 
     #[test]
@@ -241,8 +241,8 @@ mod tests {
             ]
         });
         let result = fmt(&value, "yaml", Some("Items[?Active==`true`].Name"));
-        assert!(result.contains("a"));
-        assert!(!result.contains("b"));
+        assert!(result.contains('a'));
+        assert!(!result.contains('b'));
     }
 
     // ========================================================================

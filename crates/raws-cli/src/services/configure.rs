@@ -259,6 +259,38 @@ fn ini_set_value(content: &str, section: &str, key: &str, value: &str) -> String
     result
 }
 
+async fn list_config() -> Result<()> {
+    debug!("executing configure list");
+
+    let aws_dir = dirs::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .join(".aws");
+
+    let config_path = aws_dir.join("config");
+    if config_path.exists() {
+        let content = tokio::fs::read_to_string(&config_path)
+            .await
+            .context("failed to read config file")?;
+        println!("      Name                    Value             Type    Location");
+        println!("      ----                    -----             ----    --------");
+        for line in content.lines() {
+            let line = line.trim();
+            if line.starts_with('[') || line.is_empty() {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                println!(
+                    "    {:25} {:17} config-file    ~/.aws/config",
+                    key.trim(),
+                    value.trim()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,36 +356,4 @@ mod tests {
         assert!(!is_credential_key("region"));
         assert!(!is_credential_key("output"));
     }
-}
-
-async fn list_config() -> Result<()> {
-    debug!("executing configure list");
-
-    let aws_dir = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
-        .join(".aws");
-
-    let config_path = aws_dir.join("config");
-    if config_path.exists() {
-        let content = tokio::fs::read_to_string(&config_path)
-            .await
-            .context("failed to read config file")?;
-        println!("      Name                    Value             Type    Location");
-        println!("      ----                    -----             ----    --------");
-        for line in content.lines() {
-            let line = line.trim();
-            if line.starts_with('[') || line.is_empty() {
-                continue;
-            }
-            if let Some((key, value)) = line.split_once('=') {
-                println!(
-                    "    {:25} {:17} config-file    ~/.aws/config",
-                    key.trim(),
-                    value.trim()
-                );
-            }
-        }
-    }
-
-    Ok(())
 }

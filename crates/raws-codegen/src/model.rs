@@ -147,6 +147,10 @@ pub struct Shape {
     /// Whether this is an error type.
     #[serde(default)]
     pub error: Option<ErrorInfo>,
+    /// Whether this is a document type (arbitrary JSON).
+    /// Document types are represented as `aws_smithy_types::Document` in the SDK.
+    #[serde(default)]
+    pub document: bool,
 }
 
 /// Error information for error shapes.
@@ -520,7 +524,7 @@ mod tests {
         assert!(paginator.limit_key.is_some(), "missing limit_key");
     }
 
-    /// Verifies that discover_services returns results in sorted order,
+    /// Verifies that `discover_services` returns results in sorted order,
     /// which codegen depends on for deterministic feature flag generation.
     #[test]
     fn test_should_discover_services_in_sorted_order() {

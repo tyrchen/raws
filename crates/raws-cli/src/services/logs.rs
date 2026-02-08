@@ -285,14 +285,14 @@ mod tests {
     #[test]
     fn test_should_convert_epoch_to_datetime() {
         // Unix epoch
-        let (y, m, d, h, min, s) = epoch_to_datetime(0);
-        assert_eq!((y, m, d, h, min, s), (1970, 1, 1, 0, 0, 0));
+        let (year, month, day, hour, min, sec) = epoch_to_datetime(0);
+        assert_eq!((year, month, day, hour, min, sec), (1970, 1, 1, 0, 0, 0));
     }
 
     #[test]
     fn test_should_convert_known_date() {
         // 2024-01-15 09:50:45 UTC = 1705312245
-        let (y, m, d, h, min, s) = epoch_to_datetime(1_705_312_245);
-        assert_eq!((y, m, d, h, min, s), (2024, 1, 15, 9, 50, 45));
+        let (year, month, day, hour, min, sec) = epoch_to_datetime(1_705_312_245);
+        assert_eq!((year, month, day, hour, min, sec), (2024, 1, 15, 9, 50, 45));
     }
 }

@@ -187,7 +187,7 @@ mod tests {
     }
 
     fn past() -> SystemTime {
-        SystemTime::now() - Duration::from_secs(3600)
+        SystemTime::now() - Duration::from_hours(1)
     }
 
     #[test]

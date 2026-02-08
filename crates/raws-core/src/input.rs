@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn test_should_parse_json_array_with_whitespace() {
-        let result = parse_input_value(r#"  [1, 2, 3]  "#).unwrap();
+        let result = parse_input_value("  [1, 2, 3]  ").unwrap();
         assert_eq!(result, json!([1, 2, 3]));
     }
 

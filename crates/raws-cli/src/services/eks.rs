@@ -359,15 +359,15 @@ mod tests {
         let users = entry.get("users").and_then(|v| v.as_sequence()).unwrap();
         let user = users[0].as_mapping().unwrap();
         let user_data = user
-            .get(&serde_yaml_ng::Value::String("user".to_string()))
+            .get(serde_yaml_ng::Value::String("user".to_string()))
             .and_then(|v| v.as_mapping())
             .unwrap();
         let exec = user_data
-            .get(&serde_yaml_ng::Value::String("exec".to_string()))
+            .get(serde_yaml_ng::Value::String("exec".to_string()))
             .and_then(|v| v.as_mapping())
             .unwrap();
         let args = exec
-            .get(&serde_yaml_ng::Value::String("args".to_string()))
+            .get(serde_yaml_ng::Value::String("args".to_string()))
             .and_then(|v| v.as_sequence())
             .unwrap();
 
@@ -381,7 +381,7 @@ mod tests {
     fn test_should_merge_new_cluster_into_existing_kubeconfig() {
         use serde_yaml_ng::Value;
 
-        let existing_yaml = r#"
+        let existing_yaml = r"
 apiVersion: v1
 kind: Config
 clusters:
@@ -399,7 +399,7 @@ users:
     user:
       exec:
         command: aws
-"#;
+";
 
         let mut existing: Value = serde_yaml_ng::from_str(existing_yaml).unwrap();
 
@@ -416,7 +416,7 @@ users:
         let clusters = existing
             .as_mapping()
             .unwrap()
-            .get(&Value::String("clusters".to_string()))
+            .get(Value::String("clusters".to_string()))
             .and_then(|v| v.as_sequence())
             .unwrap();
         assert_eq!(clusters.len(), 2);
@@ -424,7 +424,7 @@ users:
         let current_ctx = existing
             .as_mapping()
             .unwrap()
-            .get(&Value::String("current-context".to_string()))
+            .get(Value::String("current-context".to_string()))
             .and_then(|v| v.as_str())
             .unwrap();
         assert_eq!(current_ctx, "new-context");
@@ -457,7 +457,7 @@ users:
         let clusters = existing
             .as_mapping()
             .unwrap()
-            .get(&Value::String("clusters".to_string()))
+            .get(Value::String("clusters".to_string()))
             .and_then(|v| v.as_sequence())
             .unwrap();
         // Should still be 1 cluster, not 2

@@ -17,6 +17,6 @@ pub use config::AwsContext;
 pub use error::{RawsError, Result};
 pub use input::parse_input_value;
 pub use paramfile::{is_param_file_uri, resolve_param_value};
-pub use sdk::IntoOpt;
+pub use sdk::{IntoOpt, json_to_document};
 pub use shorthand::ShorthandParser;
 pub use types::{OutputFormat, ServiceOperation};

@@ -5,10 +5,11 @@
 //! codegen output, missing feature flags, clap wiring errors, etc.).
 
 use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 
 fn raws() -> Command {
-    Command::cargo_bin("raws").expect("raws binary should be available")
+    cargo_bin_cmd!("raws")
 }
 
 /// Verifies the binary boots, all services register, and global arg parsing

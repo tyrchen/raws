@@ -74,6 +74,44 @@ impl<'a, T: Sized + 'a> IntoOpt<&'a T> for &'a T {
     }
 }
 
+/// Convert a `serde_json::Value` to an `aws_smithy_types::Document`.
+///
+/// Document types in the AWS SDK represent protocol-agnostic open content
+/// (arbitrary JSON). This function performs a recursive conversion from
+/// the standard `serde_json::Value` representation to the SDK's `Document` type.
+///
+/// # Errors
+///
+/// Returns an error if a JSON number cannot be represented as a Document number.
+pub fn json_to_document(value: &serde_json::Value) -> aws_smithy_types::Document {
+    match value {
+        serde_json::Value::Null => aws_smithy_types::Document::Null,
+        serde_json::Value::Bool(b) => aws_smithy_types::Document::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                aws_smithy_types::Document::Number(aws_smithy_types::Number::PosInt(u))
+            } else if let Some(i) = n.as_i64() {
+                aws_smithy_types::Document::Number(aws_smithy_types::Number::NegInt(i))
+            } else {
+                aws_smithy_types::Document::Number(aws_smithy_types::Number::Float(
+                    n.as_f64().unwrap_or(0.0),
+                ))
+            }
+        }
+        serde_json::Value::String(s) => aws_smithy_types::Document::String(s.clone()),
+        serde_json::Value::Array(arr) => {
+            aws_smithy_types::Document::Array(arr.iter().map(json_to_document).collect())
+        }
+        serde_json::Value::Object(obj) => {
+            let map = obj
+                .iter()
+                .map(|(k, v)| (k.clone(), json_to_document(v)))
+                .collect();
+            aws_smithy_types::Document::Object(map)
+        }
+    }
+}
+
 /// Specialization for `&str` references.
 impl<'a> IntoOpt<&'a str> for &'a str {
     #[inline]

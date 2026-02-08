@@ -149,8 +149,8 @@ mod tests {
     #[test]
     fn test_should_format_array() {
         let result = format_json(&json!([1, 2, 3]));
-        assert!(result.contains("1"));
-        assert!(result.contains("3"));
+        assert!(result.contains('1'));
+        assert!(result.contains('3'));
     }
 
     #[test]
@@ -256,7 +256,7 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        keys.sort();
+        keys.sort_unstable();
         assert_eq!(
             keys,
             vec!["Arn", "CreateDate", "Path", "UserId", "UserName"]
