@@ -21,6 +21,7 @@
 //! - Explicit lists: `Key=[val1,val2,val3]`
 //! - Nested structures: `Key={SubKey=val,SubKey2=val2}`
 //! - Quoted values: `Key='value with spaces'` or `Key="value with spaces"`
+//! - File reference syntax: `Key@=value` (treated like `Key=value`)
 //! - Empty values: `Key=`
 
 use std::fmt;
@@ -119,11 +120,15 @@ impl ShorthandParser {
         Ok(Value::Object(map))
     }
 
-    /// Parse a single `key=value` pair.
+    /// Parse a single `key=value` or `key@=value` pair.
+    ///
+    /// The `@=` syntax is an alternative assignment operator used by awscli
+    /// for file references. At the shorthand parser level, both `=` and `@=`
+    /// are treated identically.
     fn parse_keyval(&mut self) -> Result<(String, Value), ShorthandError> {
         let key = self.parse_key()?;
         self.consume_whitespace();
-        self.expect('=')?;
+        self.expect_assignment()?;
         self.consume_whitespace();
         let values = self.parse_values()?;
         Ok((key, values))
@@ -251,8 +256,15 @@ impl ShorthandParser {
         while i < self.input.len() && self.input[i].is_whitespace() {
             i += 1;
         }
-        // Check for '='.
-        i < self.input.len() && self.input[i] == '='
+        // Check for '=' or '@='.
+        if i >= self.input.len() {
+            return false;
+        }
+        if self.input[i] == '=' {
+            return true;
+        }
+        // '@=' pattern: '@' followed by '='
+        self.input[i] == '@' && i + 1 < self.input.len() && self.input[i + 1] == '='
     }
 
     /// Parse an explicit list: `[val1,val2,val3]`.
@@ -299,7 +311,7 @@ impl ShorthandParser {
         while !self.at_eof() && self.current() != '}' {
             let key = self.parse_key()?;
             self.consume_whitespace();
-            self.expect('=')?;
+            self.expect_assignment()?;
             self.consume_whitespace();
             let val = self.parse_explicit_value()?;
             self.consume_whitespace();
@@ -467,6 +479,20 @@ impl ShorthandParser {
         }
         self.index += 1;
         Ok(())
+    }
+
+    /// Expect and consume an assignment operator (`=` or `@=`).
+    fn expect_assignment(&mut self) -> Result<(), ShorthandError> {
+        if self.at_eof() {
+            return Err(self.syntax_error("=", "EOF"));
+        }
+        if self.current() == '@' {
+            self.index += 1;
+            if self.at_eof() || self.current() != '=' {
+                return Err(self.syntax_error("=", "EOF"));
+            }
+        }
+        self.expect('=')
     }
 
     /// Consume whitespace characters.
@@ -1201,9 +1227,47 @@ mod tests {
     }
 
     // ========================================================================
-    // P1 regression targets: @= file reference syntax (audit gap #7)
-    // Un-ignore these when @= syntax is implemented
+    // @= file reference syntax (awscli parity)
     // ========================================================================
+
+    #[test]
+    fn test_should_parse_at_equals_as_regular_key_value() {
+        // awscli: foo@=bar behaves like foo=bar for non-file values
+        assert_eq!(parse("foo@=bar"), json!({"foo": "bar"}));
+    }
+
+    #[test]
+    fn test_should_parse_at_equals_mixed_with_regular() {
+        // awscli: mixing @= and = keys
+        assert_eq!(
+            parse("foo@=a,b,bar=c,d"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_at_equals_in_hash() {
+        assert_eq!(
+            parse("Bar@=baz,Name={foo@=bar}"),
+            json!({"Bar": "baz", "Name": {"foo": "bar"}})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_at_equals_in_list_of_hashes() {
+        assert_eq!(
+            parse("Name=[{foo@=bar}, {baz=qux}]"),
+            json!({"Name": [{"foo": "bar"}, {"baz": "qux"}]})
+        );
+    }
+
+    #[test]
+    fn test_should_parse_at_equals_with_explicit_list() {
+        assert_eq!(
+            parse("foo=[a,b],bar@=[c,d]"),
+            json!({"foo": ["a", "b"], "bar": ["c", "d"]})
+        );
+    }
 
     // ========================================================================
     // Additional edge cases from awscli parity audit
