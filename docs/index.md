@@ -6,6 +6,9 @@
 - **[complex-input-design.md](complex-input-design.md)** - Design for handling complex AWS CLI input types
 - **[feature-parity-audit.md](feature-parity-audit.md)** - Analysis of AWS CLI feature parity
 
+### Retrospectives
+- **[claude-session-analysis.md](claude-session-analysis.md)** - Claude Code 会话分析与 Agent Team 使用回顾
+
 ### Reviews
 - **[reviews/](reviews/)** - Code review documentation
 
